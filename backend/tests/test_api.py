@@ -50,6 +50,13 @@ def test_employee_not_found() -> None:
     assert response.status_code == 404
 
 
+def test_employee_detail_returns_200() -> None:
+    with client() as api:
+        response = api.get("/api/employees/qa-engineer")
+    assert response.status_code == 200
+    assert response.json()["id"] == "qa-engineer"
+
+
 def test_mission_validation() -> None:
     with client() as api:
         response = api.post("/api/tasks", json={"title": "x", "description": "too short"})

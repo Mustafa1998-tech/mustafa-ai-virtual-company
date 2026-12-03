@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.config import AGENT_MAX_CONCURRENCY
 from app.database.db import SessionLocal
-from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
+from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, Message, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
 from app.events.bus import bus, event
 from app.models.schemas import BreakUpdate, HireEmployeeRequest, MeetingCreate, MissionCreate, ModelUpdate, TaskDecision
 from app.services.company import company
