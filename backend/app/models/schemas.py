@@ -24,3 +24,20 @@ class MeetingCreate(BaseModel):
 
 class TaskDecision(BaseModel):
     note: str = ""
+
+
+class SkillInput(BaseModel):
+    filename: str = Field(min_length=1, max_length=160)
+    content: str = Field(min_length=1, max_length=524288)
+
+
+class HireEmployeeRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    name_en: str = ""
+    job_title: str = Field(min_length=2, max_length=160)
+    department: str = Field(min_length=2, max_length=120)
+    model: str = Field(min_length=1, max_length=120)
+    avatar_key: str = "businessman"
+    description: str = ""
+    permissions: list[str] = Field(default_factory=list)
+    skills: list[SkillInput] = Field(default_factory=list)

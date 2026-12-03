@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import DATABASE_URL
@@ -32,3 +32,24 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def ensure_schema() -> None:
+    """Create new tables and add backwards-compatible columns for existing SQLite DBs."""
+    from app.database.models import Base
+
+    Base.metadata.create_all(bind=engine)
+    if not DATABASE_URL.startswith("sqlite"):
+        return
+    columns = {
+        "department": "VARCHAR(120) NOT NULL DEFAULT ''",
+        "description": "TEXT NOT NULL DEFAULT ''",
+        "workspace_path": "VARCHAR(300) NOT NULL DEFAULT ''",
+        "provisioning_status": "VARCHAR(32) NOT NULL DEFAULT 'seeded'",
+        "archived": "BOOLEAN NOT NULL DEFAULT 0",
+    }
+    existing = {column["name"] for column in inspect(engine).get_columns("employees")}
+    with engine.begin() as connection:
+        for name, definition in columns.items():
+            if name not in existing:
+                connection.execute(text(f'ALTER TABLE employees ADD COLUMN "{name}" {definition}'))

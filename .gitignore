@@ -43,3 +43,7 @@ Thumbs.db
 backend/tests/*.db
 backend/tests/*.db-shm
 backend/tests/*.db-wal
+
+# Local agent/test artifacts
+.superpowers/
+frontend/test-results/

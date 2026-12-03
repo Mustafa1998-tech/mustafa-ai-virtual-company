@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -40,6 +40,11 @@ class Employee(Base):
     desk_y: Mapped[float] = mapped_column(Float, default=0.0)
     desk_z: Mapped[float] = mapped_column(Float, default=0.0)
     facing: Mapped[float] = mapped_column(Float, default=0.0)
+    department: Mapped[str] = mapped_column(String(120), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    workspace_path: Mapped[str] = mapped_column(String(300), default="")
+    provisioning_status: Mapped[str] = mapped_column(String(32), default="seeded", index=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -119,3 +124,58 @@ class SystemState(Base):
     key: Mapped[str] = mapped_column(String(60), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class Skill(Base):
+    __tablename__ = "skills"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("skill"))
+    name: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    description: Mapped[str] = mapped_column(String(300), default="")
+    version: Mapped[str] = mapped_column(String(40), default="1.0.0")
+    category: Mapped[str] = mapped_column(String(80), default="general")
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class EmployeeSkill(Base):
+    __tablename__ = "employee_skills"
+    __table_args__ = (UniqueConstraint("employee_id", "skill_id", name="uq_employee_skill"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[str] = mapped_column(String(40), ForeignKey("employees.id", ondelete="CASCADE"), index=True)
+    skill_id: Mapped[str] = mapped_column(String(40), ForeignKey("skills.id", ondelete="CASCADE"), index=True)
+
+
+class Workstation(Base):
+    __tablename__ = "workstations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    zone_id: Mapped[str] = mapped_column(String(80), index=True)
+    position_x: Mapped[float] = mapped_column(Float)
+    position_y: Mapped[float] = mapped_column(Float, default=0.0)
+    position_z: Mapped[float] = mapped_column(Float)
+    rotation: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(24), default="available", index=True)
+    employee_id: Mapped[str | None] = mapped_column(String(40), ForeignKey("employees.id"), nullable=True, unique=True)
+
+
+class EmployeePermission(Base):
+    __tablename__ = "employee_permissions"
+    __table_args__ = (UniqueConstraint("employee_id", "tool_name", name="uq_employee_tool"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_id: Mapped[str] = mapped_column(String(40), ForeignKey("employees.id", ondelete="CASCADE"), index=True)
+    tool_name: Mapped[str] = mapped_column(String(80), index=True)
+    permission_level: Mapped[str] = mapped_column(String(24), default="allow")
+
+
+class ProvisioningLog(Base):
+    __tablename__ = "provisioning_logs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("prov"))
+    employee_id: Mapped[str] = mapped_column(String(40), ForeignKey("employees.id", ondelete="CASCADE"), index=True)
+    operation: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(24))
+    details: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

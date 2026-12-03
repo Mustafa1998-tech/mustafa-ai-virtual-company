@@ -9,10 +9,12 @@ from sqlalchemy import select
 
 from app.config import AGENT_MAX_CONCURRENCY
 from app.database.db import SessionLocal
-from app.database.models import Activity, Employee, Message, Task, ToolExecution, utcnow
+from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
 from app.events.bus import bus, event
-from app.models.schemas import BreakUpdate, MeetingCreate, MissionCreate, ModelUpdate, TaskDecision
+from app.models.schemas import BreakUpdate, HireEmployeeRequest, MeetingCreate, MissionCreate, ModelUpdate, TaskDecision
 from app.services.company import company
+from app.services.employee_factory import EmployeeFactory, ProvisioningError
+from app.services.office_manager import OfficeCapacityError
 from app.services.ollama import OllamaError
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,37 @@ async def employees() -> list[dict[str, Any]]:
         return [company.employee_dto(row) for row in rows]
 
 
+@router.post("/employees", status_code=201)
+async def hire_employee(body: HireEmployeeRequest) -> dict[str, Any]:
+    try:
+        employee = await EmployeeFactory(company).provision(body)
+    except (ProvisioningError, OfficeCapacityError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return company.employee_dto(employee)
+
+
+@router.get("/skills")
+async def skills() -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        return [{"id": s.id, "name": s.name, "description": s.description, "version": s.version, "category": s.category} for s in db.query(Skill).order_by(Skill.name).all()]
+
+
+@router.get("/office/workstations")
+async def workstations() -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        return [{"id": w.id, "zone_id": w.zone_id, "x": w.position_x, "y": w.position_y, "z": w.position_z, "rotation": w.rotation, "status": w.status, "employee_id": w.employee_id} for w in db.query(Workstation).order_by(Workstation.id).all()]
+
+
+@router.get("/employees/{employee_id}/provisioning-status")
+async def provisioning_status(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee:
+            raise HTTPException(404, "الموظف غير موجود")
+        logs = db.query(ProvisioningLog).filter(ProvisioningLog.employee_id == employee_id).order_by(ProvisioningLog.created_at).all()
+        return {"employee_id": employee_id, "status": employee.provisioning_status, "logs": [{"operation": l.operation, "status": l.status, "details": l.details, "created_at": company._iso(l.created_at)} for l in logs]}
+
+
 @router.get("/employees/{employee_id}")
 async def employee_detail(employee_id: str) -> dict[str, Any]:
     with SessionLocal() as db:
@@ -118,6 +151,8 @@ async def employee_detail(employee_id: str) -> dict[str, Any]:
             .order_by(ToolExecution.created_at.desc())
             .limit(30)
         ).all()
+        skill_rows = db.scalars(select(Skill).join(EmployeeSkill, EmployeeSkill.skill_id == Skill.id).where(EmployeeSkill.employee_id == employee_id)).all()
+        permission_rows = db.scalars(select(EmployeePermission).where(EmployeePermission.employee_id == employee_id)).all()
         return {
             **company.employee_dto(employee),
             "tasks": [company.task_dto(t) for t in tasks],
@@ -151,7 +186,36 @@ async def employee_detail(employee_id: str) -> dict[str, Any]:
                 }
                 for t in tools
             ],
+            "skills": [{"id": s.id, "name": s.name, "description": s.description, "version": s.version, "category": s.category} for s in skill_rows],
+            "permissions": [{"tool_name": p.tool_name, "permission_level": p.permission_level} for p in permission_rows],
         }
+
+
+@router.post("/employees/{employee_id}/archive")
+async def archive_employee(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee:
+            raise HTTPException(404, "الموظف غير موجود")
+        employee.archived = True
+        employee.online = False
+        employee.status = "offline"
+        employee.provisioning_status = "archived"
+        workstation = db.query(Workstation).filter(Workstation.employee_id == employee_id).one_or_none()
+        if workstation:
+            workstation.employee_id = None
+            workstation.status = "available"
+        db.commit()
+    await company.publish(event("employee.archived", employee_id=employee_id, message="تمت أرشفة الموظف وتحرير المكتب"))
+    return {"ok": True, "employee_id": employee_id, "archived": True}
+
+
+@router.get("/employees/{employee_id}/permissions")
+async def employee_permissions(employee_id: str) -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        if not db.get(Employee, employee_id):
+            raise HTTPException(404, "الموظف غير موجود")
+        return [{"tool_name": p.tool_name, "permission_level": p.permission_level} for p in db.query(EmployeePermission).filter(EmployeePermission.employee_id == employee_id).all()]
 
 
 @router.patch("/employees/{employee_id}/model")

@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from app.agents.prompts import EMPLOYEE_SEED, ROLE_PROMPTS
 from app.config import AGENT_MAX_CONCURRENCY, PREFERRED_MODELS
-from app.database.db import SessionLocal
+from app.database.db import SessionLocal, ensure_schema
 from app.database.models import (
     Activity,
     Base,
@@ -23,7 +23,6 @@ from app.database.models import (
     new_id,
     utcnow,
 )
-from app.database.db import engine
 from app.events.bus import bus, event
 from app.services.ollama import OllamaError, ollama
 
@@ -49,7 +48,7 @@ class Company:
     async def init(self) -> None:
         from app.agents.runner import AgentRunner  # local import avoids cycle
 
-        Base.metadata.create_all(bind=engine)
+        ensure_schema()
 
         health = await ollama.health()
         detected: list[str] = []
@@ -418,6 +417,8 @@ class Company:
             "name_en": employee.name_en,
             "title": employee.title,
             "title_en": employee.title_en,
+            "department": employee.department,
+            "description": employee.description,
             "model": employee.model,
             "status": employee.status,
             "animation_state": employee.animation_state,
@@ -428,6 +429,9 @@ class Company:
             "desk": {"x": employee.desk_x, "y": employee.desk_y, "z": employee.desk_z},
             "facing": employee.facing,
             "responsibilities": json.loads(employee.responsibilities or "[]"),
+            "workspace_path": employee.workspace_path,
+            "provisioning_status": employee.provisioning_status,
+            "archived": employee.archived,
         }
 
     @staticmethod
