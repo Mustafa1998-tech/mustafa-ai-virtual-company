@@ -23,3 +23,13 @@ test("reflects an explicit employee break in the live dashboard", async ({ page,
   });
   expect(response.ok()).toBeTruthy();
 });
+
+test("opens details when a dashboard statistic is selected", async ({ page }) => {
+  await page.goto("/");
+  const failedTasks = page.locator('[data-action="stat-open"][data-stat-key="failed"]');
+  await expect(failedTasks).toBeVisible();
+  await expect(failedTasks.locator('[data-stat="failed"]')).toHaveText(/\d/);
+  await failedTasks.click();
+  await expect(page.locator('[data-page="stat-details"]')).toBeVisible();
+  await expect(page.locator('[data-page="stat-details"] .dialog-title')).toContainText("المهام الفاشلة");
+});

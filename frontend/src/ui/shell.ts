@@ -185,18 +185,18 @@ export class UiShell {
           <span class="live-dot"></span>
         </div>
         <div class="stat-list">
-          <div class="stat-row"><span class="stat-icon">${icons.users}</span><span class="stat-label">إجمالي الموظفين</span><span class="stat-value" data-stat="total">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.userBlue}</span><span class="stat-label">الموظفون النشطون</span><span class="stat-value" data-stat="active">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.userGreen}</span><span class="stat-label">الموظفون يعملون</span><span class="stat-value" data-stat="working">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.hourglass}</span><span class="stat-label">الموظفون في الانتظار</span><span class="stat-value" data-stat="waiting">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.coffee}</span><span class="stat-label">الموظفون في الاستراحة</span><span class="stat-value" data-stat="break">0</span></div>
+          <button class="stat-row" data-action="stat-open" data-stat-key="total"><span class="stat-icon">${icons.users}</span><span class="stat-label">إجمالي الموظفين</span><span class="stat-value" data-stat="total">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="active"><span class="stat-icon">${icons.userBlue}</span><span class="stat-label">الموظفون النشطون</span><span class="stat-value" data-stat="active">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="working"><span class="stat-icon">${icons.userGreen}</span><span class="stat-label">الموظفون يعملون</span><span class="stat-value" data-stat="working">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="waiting"><span class="stat-icon">${icons.hourglass}</span><span class="stat-label">الموظفون في الانتظار</span><span class="stat-value" data-stat="waiting">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="break"><span class="stat-icon">${icons.coffee}</span><span class="stat-label">الموظفون في الاستراحة</span><span class="stat-value" data-stat="break">0</span></button>
         </div>
         <div class="panel-divider"></div>
         <div class="section-head"><span>المهام</span><span class="section-icon">${icons.clipboard}</span></div>
         <div class="stat-list">
-          <div class="stat-row"><span class="stat-icon">${icons.playSolid}</span><span class="stat-label">المهام النشطة</span><span class="stat-value" data-stat="active-tasks">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.checkCircle}</span><span class="stat-label">المهام المكتملة</span><span class="stat-value" data-stat="completed">0</span></div>
-          <div class="stat-row"><span class="stat-icon">${icons.xCircle}</span><span class="stat-label">المهام الفاشلة</span><span class="stat-value" data-stat="failed">0</span></div>
+          <button class="stat-row" data-action="stat-open" data-stat-key="active-tasks"><span class="stat-icon">${icons.playSolid}</span><span class="stat-label">المهام النشطة</span><span class="stat-value" data-stat="active-tasks">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="completed"><span class="stat-icon">${icons.checkCircle}</span><span class="stat-label">المهام المكتملة</span><span class="stat-value" data-stat="completed">0</span></button>
+          <button class="stat-row" data-action="stat-open" data-stat-key="failed"><span class="stat-icon">${icons.xCircle}</span><span class="stat-label">المهام الفاشلة</span><span class="stat-value" data-stat="failed">0</span></button>
         </div>
         <div class="ollama-foot">
           <div class="ollama-line"><strong>Ollama</strong><span class="ollama-state" data-ollama-state>جارٍ الفحص</span></div>
@@ -273,6 +273,8 @@ export class UiShell {
       } else if (action === "task-open") {
         const id = target.dataset.id;
         if (id) void this.openTask(id);
+      } else if (action === "stat-open") {
+        this.openStatDetails(target.dataset.statKey ?? "total");
       }
     });
 
@@ -407,6 +409,36 @@ export class UiShell {
         </button>`,
       )
       .join("");
+  }
+
+  private openStatDetails(key: string): void {
+    const state = this.state;
+    if (!state) return;
+    const employeeKeys: Record<string, { title: string; filter: (employee: Employee) => boolean }> = {
+      total: { title: "إجمالي الموظفين", filter: () => true },
+      active: { title: "الموظفون النشطون", filter: (employee) => employee.online },
+      working: { title: "الموظفون يعملون", filter: (employee) => employee.status === "working" || employee.status === "typing" },
+      waiting: { title: "الموظفون في الانتظار", filter: (employee) => employee.status === "waiting" },
+      break: { title: "الموظفون في الاستراحة", filter: (employee) => employee.status === "break" },
+    };
+    const taskKeys: Record<string, { title: string; filter: (task: Task) => boolean }> = {
+      "active-tasks": { title: "المهام النشطة", filter: (task) => ["queued", "running", "awaiting_approval"].includes(task.status) },
+      completed: { title: "المهام المكتملة", filter: (task) => task.status === "completed" },
+      failed: { title: "المهام الفاشلة", filter: (task) => task.status === "failed" },
+    };
+    const employeeView = employeeKeys[key];
+    const taskView = taskKeys[key];
+    if (employeeView) {
+      const employees = state.employees.filter(employeeView.filter);
+      const rows = employees.map((employee) => `<button class="mini-task stat-detail-row" data-action="employee-open" data-id="${esc(employee.id)}"><span class="mini-title">${esc(employee.name)} · ${esc(employee.title)}</span>${this.employeePill(employee)}<span class="mini-time">${esc(statusLabel(employee.status))}</span></button>`).join("");
+      this.openModal(`<section class="dialog wide" data-page="stat-details"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${employeeView.title}</h2><div class="dialog-sub">${employees.length} موظفًا مطابقًا للحالة الحالية</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="stat-detail-list">${rows || `<div class="empty-line">لا يوجد موظفون في هذه الفئة.</div>`}</div></div></section>`);
+      return;
+    }
+    if (taskView) {
+      const tasks = state.tasks.filter(taskView.filter);
+      const rows = tasks.map((task) => `<button class="mini-task stat-detail-row" data-action="task-open" data-id="${esc(task.id)}"><span class="mini-title">${esc(task.title)}</span>${taskPill(task.status)}<span class="mini-time">${formatDateTime(task.created_at)}</span></button>`).join("");
+      this.openModal(`<section class="dialog wide" data-page="stat-details"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${taskView.title}</h2><div class="dialog-sub">${tasks.length} مهمة مطابقة للحالة الحالية</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="stat-detail-list">${rows || `<div class="empty-line">لا توجد مهام في هذه الفئة.</div>`}</div></div></section>`);
+    }
   }
 
   private renderActivity(activities: Activity[]): void {

@@ -442,6 +442,21 @@ button {
   min-height: calc(52 * var(--s));
   border-radius: calc(10 * var(--s));
   padding: 0 calc(4 * var(--s));
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  transition: background 160ms ease, transform 160ms ease;
+}
+
+.stat-row:hover,
+.stat-row:focus-visible {
+  background: rgba(47, 226, 141, 0.09);
+  outline: none;
+  transform: translateX(-2px);
 }
 
 .stat-row + .stat-row {
@@ -476,6 +491,27 @@ button {
   font-weight: 700;
   color: #ffffff;
   font-variant-numeric: tabular-nums;
+}
+
+.stat-detail-list {
+  display: grid;
+  gap: calc(8 * var(--s));
+}
+
+.stat-detail-row {
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  color: inherit;
+  cursor: pointer;
+  text-align: right;
+}
+
+.stat-detail-row:hover,
+.stat-detail-row:focus-visible {
+  border-color: rgba(47, 226, 141, 0.45);
+  background: rgba(47, 226, 141, 0.09);
+  outline: none;
 }
 
 .panel-divider {
