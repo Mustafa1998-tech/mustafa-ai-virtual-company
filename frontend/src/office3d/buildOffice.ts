@@ -18,7 +18,7 @@ export interface SeatAnchor {
 
 export interface OfficeRefs {
   group: THREE.Group;
-  coffeeSpot: SeatAnchor;
+  coffeeSpots: SeatAnchor[];
   meetingSeats: SeatAnchor[];
   ownerSeat: SeatAnchor;
   seats: Record<string, SeatAnchor>;
@@ -716,7 +716,12 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
 
   return {
     group,
-    coffeeSpot: { position: new THREE.Vector3(4.35, 0, -8.42), facing: Math.PI },
+    coffeeSpots: [
+      { position: new THREE.Vector3(3.55, 0, -8.18), facing: Math.PI },
+      { position: new THREE.Vector3(5.15, 0, -8.18), facing: Math.PI },
+      { position: new THREE.Vector3(3.55, 0, -9.25), facing: Math.PI },
+      { position: new THREE.Vector3(5.15, 0, -9.25), facing: Math.PI },
+    ],
     meetingSeats,
     ownerSeat: { position: new THREE.Vector3(-6.65, 0, -8.03), facing: 0 },
     seats,

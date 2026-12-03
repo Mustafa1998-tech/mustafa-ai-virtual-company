@@ -135,9 +135,11 @@ export class AvatarManager {
         target = seat.position.clone();
         facing = seat.facing;
       } else if (breakState) {
+        const employeeIndex = Math.max(0, EMPLOYEE_ORDER.indexOf(employee.id));
+        const coffeeSpot = this.refs.coffeeSpots[employeeIndex % this.refs.coffeeSpots.length] ?? this.refs.coffeeSpots[0];
         destinationKey = "coffee";
-        target = this.refs.coffeeSpot.position.clone();
-        facing = this.refs.coffeeSpot.facing;
+        target = coffeeSpot.position.clone();
+        facing = coffeeSpot.facing;
       }
 
       const destinationChanged =
@@ -236,7 +238,10 @@ export class AvatarManager {
   }
 
   private destinationFacing(managed: ManagedAvatar): number {
-    if (managed.destination === "coffee") return this.refs.coffeeSpot.facing;
+    if (managed.destination === "coffee") {
+      const employeeIndex = Math.max(0, EMPLOYEE_ORDER.indexOf(managed.employee?.id ?? ""));
+      return (this.refs.coffeeSpots[employeeIndex % this.refs.coffeeSpots.length] ?? this.refs.coffeeSpots[0]).facing;
+    }
     if (managed.destination === "meeting") {
       const index = Math.max(0, EMPLOYEE_ORDER.indexOf(managed.employee?.id ?? ""));
       return this.refs.meetingSeats[index]?.facing ?? 0;
