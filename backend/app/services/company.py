@@ -432,6 +432,8 @@ class Company:
             "workspace_path": employee.workspace_path,
             "provisioning_status": employee.provisioning_status,
             "archived": employee.archived,
+            "is_manager": employee.is_manager,
+            "office_type": employee.office_type,
         }
 
     @staticmethod

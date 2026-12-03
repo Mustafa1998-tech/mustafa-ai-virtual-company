@@ -45,6 +45,8 @@ class Employee(Base):
     workspace_path: Mapped[str] = mapped_column(String(300), default="")
     provisioning_status: Mapped[str] = mapped_column(String(32), default="seeded", index=True)
     archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_manager: Mapped[bool] = mapped_column(Boolean, default=False)
+    office_type: Mapped[str] = mapped_column(String(24), default="shared")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

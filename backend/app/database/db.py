@@ -47,6 +47,8 @@ def ensure_schema() -> None:
         "workspace_path": "VARCHAR(300) NOT NULL DEFAULT ''",
         "provisioning_status": "VARCHAR(32) NOT NULL DEFAULT 'seeded'",
         "archived": "BOOLEAN NOT NULL DEFAULT 0",
+        "is_manager": "BOOLEAN NOT NULL DEFAULT 0",
+        "office_type": "VARCHAR(24) NOT NULL DEFAULT 'shared'",
     }
     existing = {column["name"] for column in inspect(engine).get_columns("employees")}
     with engine.begin() as connection:

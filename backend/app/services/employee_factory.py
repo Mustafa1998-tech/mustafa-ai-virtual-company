@@ -32,7 +32,10 @@ class EmployeeFactory:
             employee_id = f"emp_{safe_base}_{new_id('x').split('_', 1)[1]}"
             occupied = {row.employee_id for row in db.query(Workstation).filter(Workstation.employee_id.is_not(None)).all()}
             positions = OfficeManager().positions
-            position = next((item for item in positions if item.id not in occupied), None)
+            requested_office = request.office_type if request.office_type in {"shared", "private"} else "shared"
+            position = next((item for item in positions if item.id not in occupied and (requested_office == "shared" or item.zone_id == "private")), None)
+            if position is None and requested_office == "private":
+                raise OfficeCapacityError("لا توجد مكاتب خاصة متاحة حاليًا")
             if position is None:
                 raise OfficeCapacityError("لا توجد مكاتب متاحة إضافية في المكتب الافتراضي")
             employee = Employee(
@@ -49,6 +52,8 @@ class EmployeeFactory:
                 online=False,
                 provisioning_status="provisioning",
                 avatar_key=request.avatar_key,
+                is_manager=request.is_manager,
+                office_type=requested_office,
             )
             db.add(employee)
             db.add(ProvisioningLog(employee_id=employee_id, operation="employee_created", status="ok", details="created"))

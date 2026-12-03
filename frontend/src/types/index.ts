@@ -43,6 +43,8 @@ export interface Employee {
   workspace_path?: string;
   provisioning_status?: string;
   archived?: boolean;
+  is_manager?: boolean;
+  office_type?: "shared" | "private" | string;
 }
 
 export interface Task {

@@ -26,6 +26,10 @@ class OfficeManager:
         OfficePosition("desk_engineering_02", "engineering", 2.75, 0.0, 3.69),
         OfficePosition("desk_expansion_01", "expansion", -1.2, 0.0, 0.4),
         OfficePosition("desk_expansion_02", "expansion", 1.2, 0.0, 0.4),
+        OfficePosition("desk_expansion_03", "expansion", -6.2, 0.0, 0.8),
+        OfficePosition("desk_expansion_04", "expansion", 6.2, 0.0, 0.8),
+        OfficePosition("desk_private_01", "private", -6.2, 0.0, 3.8),
+        OfficePosition("desk_private_02", "private", 6.2, 0.0, 3.8),
     )
 
     def __init__(self, _workspace_root: Path | None = None, capacity: int | None = None):
