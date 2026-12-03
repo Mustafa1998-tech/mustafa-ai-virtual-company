@@ -1,0 +1,45 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual env
+.venv/
+venv/
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Runtime / local data
+backend/data/*.db
+backend/data/*.db-shm
+backend/data/*.db-wal
+backend/workspace/*
+!backend/workspace/.gitkeep
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
+
+# Temp
+*.tmp
+*.swp
+
+# Test DB
+backend/tests/*.db
+backend/tests/*.db-shm
+backend/tests/*.db-wal

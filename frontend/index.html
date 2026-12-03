@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1a232e" />
+    <title>Mustafa AI Virtual Company</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="office-canvas" aria-label="المكتب الافتراضي ثلاثي الأبعاد"></canvas>
+      <div id="vignette"></div>
+      <div id="labels-layer"></div>
+      <div id="ui-root"></div>
+      <div id="overlay-root"></div>
+      <div id="loading-screen">
+        <div class="loading-card">
+          <div class="loading-logo" id="loading-logo"></div>
+          <div class="loading-title">Mustafa AI Virtual Company</div>
+          <div class="loading-sub">جارٍ تجهيز المكتب الافتراضي والنماذج المحلية</div>
+          <div class="loading-bar"><span id="loading-progress"></span></div>
+          <div class="loading-note" id="loading-note">0%</div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

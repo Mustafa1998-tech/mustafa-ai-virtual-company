@@ -1,0 +1,428 @@
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import type { Employee, Snapshot } from "../types";
+import { AvatarManager } from "./AvatarManager";
+import { buildOffice, type OfficeRefs } from "./buildOffice";
+import { createMaterials } from "./materials";
+import type { AvatarMode } from "./HumanAvatar";
+
+interface OfficeSceneCallbacks {
+  onSelect?: (id: string | null) => void;
+  onCameraMode?: (orbit: boolean) => void;
+}
+
+interface LabelEntry {
+  element: HTMLButtonElement;
+  name: HTMLElement;
+  role: HTMLElement;
+  dot: HTMLElement;
+  offset: [number, number];
+}
+
+const OWNER_LABEL = {
+  name: "المدير التنفيذي",
+  role: "(Mustafa)",
+};
+
+const LABEL_OFFSETS: Record<string, [number, number]> = {
+  owner: [-8, -6],
+  "ceo-assistant": [-14, -4],
+  cto: [10, -8],
+  developer: [18, -6],
+  "qa-engineer": [-12, -8],
+};
+
+function statusTone(status: string, online: boolean): string {
+  if (!online) return "offline";
+  if (status === "break") return "break";
+  if (status === "waiting") return "waiting";
+  if (status === "error") return "error";
+  if (status === "meeting") return "meeting";
+  if (status === "thinking") return "thinking";
+  if (status === "talking") return "talking";
+  return "online";
+}
+
+export class OfficeScene {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly camera: THREE.PerspectiveCamera;
+  readonly controls: OrbitControls;
+  readonly avatars: AvatarManager;
+  private readonly refs: OfficeRefs;
+  private readonly labelsLayer: HTMLElement;
+  private readonly labels = new Map<string, LabelEntry>();
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointer = new THREE.Vector2();
+  private readonly projected = new THREE.Vector3();
+  private readonly clock = new THREE.Clock();
+  private readonly homeTarget = new THREE.Vector3(0.55, 0.55, -2.35);
+  private readonly homePosition = new THREE.Vector3(0.55, 10.4, 13.9);
+  private readonly tween = {
+    active: false,
+    start: 0,
+    duration: 850,
+    fromPosition: new THREE.Vector3(),
+    toPosition: new THREE.Vector3(),
+    fromTarget: new THREE.Vector3(),
+    toTarget: new THREE.Vector3(),
+  };
+  private pointerDown = { x: 0, y: 0 };
+  private scale = 1;
+  private frame = 0;
+  private orbitMode = false;
+  private orbitPending = false;
+  private readonly orbitTarget = new THREE.Vector3(0.3, 1.0, 0.0);
+  private disposeFns: Array<() => void> = [];
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    labelsLayer: HTMLElement,
+    private readonly callbacks: OfficeSceneCallbacks = {},
+  ) {
+    this.labelsLayer = labelsLayer;
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      alpha: true,
+      powerPreference: "high-performance",
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.7));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 0.84;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const params = new URLSearchParams(window.location.search);
+    const num = (key: string, fallback: number): number => {
+      const raw = params.get(key);
+      const value = raw === null ? Number.NaN : Number(raw);
+      return Number.isFinite(value) ? value : fallback;
+    };
+    this.homePosition.set(num("cx", 0.3), num("cy", 3.6), num("cz", 11.0));
+    this.homeTarget.set(num("tx", 0.3), num("ty", 1.0), num("tz", -1.0));
+
+    this.camera = new THREE.PerspectiveCamera(num("fov", 50), 1, 0.1, 90);
+    this.camera.position.copy(this.homePosition);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.target.copy(this.homeTarget);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.075;
+    this.controls.enablePan = false;
+    this.controls.minDistance = 7;
+    this.controls.maxDistance = 31;
+    this.controls.minPolarAngle = 0.32;
+    this.controls.maxPolarAngle = Math.PI / 2 - 0.06;
+    this.controls.zoomSpeed = 0.75;
+    this.controls.update();
+
+    const materials = createMaterials();
+    this.refs = buildOffice(materials);
+    this.scene.add(this.refs.group);
+    this.avatars = new AvatarManager(this.scene, this.refs);
+    this.setupEnvironment();
+    this.addLights();
+    this.addOwnerLabel();
+    this.bindEvents();
+    this.resize();
+    this.renderer.setAnimationLoop(() => this.tick());
+  }
+
+  private setupEnvironment(): void {
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = environment;
+    this.scene.environmentIntensity = 0.38;
+    pmrem.dispose();
+  }
+
+  private addLights(): void {
+    const hemisphere = new THREE.HemisphereLight(0xf4f8ff, 0x9a8f7e, 0.82);
+    this.scene.add(hemisphere);
+    const ambient = new THREE.AmbientLight(0xffffff, 0.24);
+    this.scene.add(ambient);
+
+    const key = new THREE.DirectionalLight(0xffedcd, 1.65);
+    key.position.set(-7.5, 14.5, 8.5);
+    key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.left = -16;
+    key.shadow.camera.right = 16;
+    key.shadow.camera.top = 14;
+    key.shadow.camera.bottom = -14;
+    key.shadow.camera.near = 1;
+    key.shadow.camera.far = 40;
+    key.shadow.bias = -0.0006;
+    key.shadow.normalBias = 0.025;
+    this.scene.add(key);
+
+    const fill = new THREE.DirectionalLight(0xcfe4ff, 0.42);
+    fill.position.set(10, 7, 9);
+    this.scene.add(fill);
+
+    const rim = new THREE.DirectionalLight(0xffffff, 0.24);
+    rim.position.set(0, 5, -9);
+    this.scene.add(rim);
+  }
+
+  private addOwnerLabel(): void {
+    this.createLabel("owner", OWNER_LABEL.name, OWNER_LABEL.role, true);
+  }
+
+  private createLabel(id: string, name: string, role: string, active: boolean): LabelEntry {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.className = `agent-label ${active ? "is-active" : ""}`;
+    element.dataset.employee = id;
+    const dot = document.createElement("span");
+    dot.className = "agent-dot";
+    const content = document.createElement("span");
+    content.className = "agent-copy";
+    const nameElement = document.createElement("span");
+    nameElement.className = "agent-name";
+    nameElement.textContent = name;
+    const roleElement = document.createElement("span");
+    roleElement.className = "agent-role";
+    roleElement.textContent = role;
+    content.append(nameElement, roleElement);
+    element.append(dot, content);
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.callbacks.onSelect?.(id);
+    });
+    this.labelsLayer.appendChild(element);
+    const entry = {
+      element,
+      name: nameElement,
+      role: roleElement,
+      dot,
+      offset: LABEL_OFFSETS[id] ?? [0, 0],
+    };
+    this.labels.set(id, entry);
+    return entry;
+  }
+
+  async init(onProgress?: (fraction: number, note: string) => void): Promise<void> {
+    onProgress?.(0.2, "بناء المكتب ثلاثي الأبعاد");
+    await this.avatars.load((fraction) => onProgress?.(0.25 + fraction * 0.7, "تحميل نماذج الموظفين"));
+    onProgress?.(1, "جاهز");
+  }
+
+  applySnapshot(snapshot: Snapshot): void {
+    this.avatars.applySnapshot(snapshot);
+    for (const employee of snapshot.employees) {
+      let entry = this.labels.get(employee.id);
+      if (!entry) {
+        entry = this.createLabel(employee.id, employee.name, `(${employee.title_en})`, false);
+      }
+      entry.name.textContent = employee.name;
+      entry.role.textContent = `(${employee.title_en})`;
+      entry.element.dataset.status = statusTone(employee.status, employee.online);
+      entry.element.classList.toggle("is-offline", !employee.online);
+      entry.element.title = `${employee.title} — ${employee.model}`;
+    }
+    if (this.avatars.owner) this.labels.get("owner")!.element.dataset.status = "online";
+  }
+
+  flash(id: string, mode: AvatarMode, seconds = 3.5): void {
+    this.avatars.flash(id, mode, seconds);
+  }
+
+  select(id: string | null): void {
+    this.avatars.setSelected(id);
+    for (const [labelId, label] of this.labels) {
+      label.element.classList.toggle("is-selected", labelId === id);
+    }
+  }
+
+  resetCamera(): void {
+    this.leaveOrbit();
+    this.tweenCamera(this.homePosition, this.homeTarget);
+  }
+
+  toggle360(): boolean {
+    if (this.orbitMode || this.orbitPending) {
+      this.leaveOrbit();
+      this.resetCamera();
+      return false;
+    }
+    const offset = this.camera.position.clone().sub(this.orbitTarget);
+    const azimuth = Number.isFinite(Math.atan2(offset.x, offset.z)) ? Math.atan2(offset.x, offset.z) : 0;
+    const distance = 7.9;
+    const polar = 1.25;
+    const horizontal = distance * Math.sin(polar);
+    const position = new THREE.Vector3(
+      this.orbitTarget.x + Math.sin(azimuth) * horizontal,
+      this.orbitTarget.y + Math.cos(polar) * distance,
+      this.orbitTarget.z + Math.cos(azimuth) * horizontal,
+    );
+    this.orbitPending = true;
+    this.callbacks.onCameraMode?.(true);
+    this.tweenCamera(position, this.orbitTarget.clone(), 1000);
+    return true;
+  }
+
+  private leaveOrbit(): void {
+    if (!this.orbitMode && !this.orbitPending) return;
+    this.orbitMode = false;
+    this.orbitPending = false;
+    this.controls.autoRotate = false;
+    this.controls.minDistance = 7;
+    this.controls.maxDistance = 31;
+    this.controls.minPolarAngle = 0.32;
+    this.controls.maxPolarAngle = Math.PI / 2 - 0.06;
+    this.callbacks.onCameraMode?.(false);
+  }
+
+  focus(id: string): void {
+    this.leaveOrbit();
+    const point = this.refs.focusPoints[id];
+    if (!point) {
+      this.resetCamera();
+      return;
+    }
+    const position = point.clone().add(new THREE.Vector3(0, 3.1, 6.2));
+    this.tweenCamera(position, point.clone().add(new THREE.Vector3(0, 0.05, 0)));
+  }
+
+  zoom(direction: "in" | "out"): void {
+    this.leaveOrbit();
+    const target = this.controls.target;
+    const offset = this.camera.position.clone().sub(target);
+    const distance = offset.length();
+    const next = THREE.MathUtils.clamp(distance * (direction === "in" ? 0.86 : 1.16), 8, 29);
+    offset.setLength(next);
+    this.tweenCamera(target.clone().add(offset), target.clone(), 320);
+  }
+
+  private tweenCamera(position: THREE.Vector3, target: THREE.Vector3, duration = 850): void {
+    this.tween.active = true;
+    this.tween.start = performance.now();
+    this.tween.duration = duration;
+    this.tween.fromPosition.copy(this.camera.position);
+    this.tween.toPosition.copy(position);
+    this.tween.fromTarget.copy(this.controls.target);
+    this.tween.toTarget.copy(target);
+  }
+
+  private bindEvents(): void {
+    const resize = () => this.resize();
+    window.addEventListener("resize", resize);
+    this.disposeFns.push(() => window.removeEventListener("resize", resize));
+
+    const pointerDown = (event: PointerEvent) => {
+      this.pointerDown = { x: event.clientX, y: event.clientY };
+    };
+    const pointerUp = (event: PointerEvent) => {
+      const moved = Math.hypot(event.clientX - this.pointerDown.x, event.clientY - this.pointerDown.y);
+      if (moved > 6) return;
+      const id = this.pick(event.clientX, event.clientY);
+      this.callbacks.onSelect?.(id);
+    };
+    let hoverFrame = 0;
+    const pointerMove = (event: PointerEvent) => {
+      if (hoverFrame) return;
+      hoverFrame = requestAnimationFrame(() => {
+        hoverFrame = 0;
+        const id = this.pick(event.clientX, event.clientY);
+        this.canvas.style.cursor = id ? "pointer" : "default";
+      });
+    };
+    const doubleClick = (event: MouseEvent) => {
+      const id = this.pick(event.clientX, event.clientY);
+      if (id) this.focus(id);
+    };
+    this.canvas.addEventListener("pointerdown", pointerDown);
+    this.canvas.addEventListener("pointerup", pointerUp);
+    this.canvas.addEventListener("pointermove", pointerMove);
+    this.canvas.addEventListener("dblclick", doubleClick);
+    this.disposeFns.push(() => {
+      this.canvas.removeEventListener("pointerdown", pointerDown);
+      this.canvas.removeEventListener("pointerup", pointerUp);
+      this.canvas.removeEventListener("pointermove", pointerMove);
+      this.canvas.removeEventListener("dblclick", doubleClick);
+    });
+  }
+
+  private pick(clientX: number, clientY: number): string | null {
+    const rect = this.canvas.getBoundingClientRect();
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObjects(this.avatars.getPickables(), true);
+    if (hits.length === 0) return null;
+    return this.avatars.employeeFromObject(hits[0].object);
+  }
+
+  private resize(): void {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    this.renderer.setSize(width, height, false);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.scale = width / 1672;
+  }
+
+  private tick(): void {
+    const dt = Math.min(this.clock.getDelta(), 0.05);
+    this.frame += 1;
+    this.avatars.update(dt);
+    this.controls.update();
+    if (this.tween.active) {
+      const progress = Math.min(1, (performance.now() - this.tween.start) / this.tween.duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      this.camera.position.lerpVectors(this.tween.fromPosition, this.tween.toPosition, eased);
+      this.controls.target.lerpVectors(this.tween.fromTarget, this.tween.toTarget, eased);
+      if (progress >= 1) {
+        this.tween.active = false;
+        if (this.orbitPending) {
+          this.orbitPending = false;
+          this.orbitMode = true;
+          this.controls.minDistance = 4.5;
+          this.controls.maxDistance = 8.2;
+          this.controls.minPolarAngle = 1.02;
+          this.controls.maxPolarAngle = 1.42;
+          this.controls.autoRotateSpeed = 1.6;
+          this.controls.autoRotate = true;
+        }
+      }
+    }
+    this.updateLabels();
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  private updateLabels(): void {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    for (const [id, label] of this.labels) {
+      const position = this.avatars.getHeadPosition(id, this.projected);
+      if (!position) {
+        label.element.style.display = "none";
+        continue;
+      }
+      position.project(this.camera);
+      if (position.z > 1 || position.z < -1) {
+        label.element.style.display = "none";
+        continue;
+      }
+      const x = (position.x * 0.5 + 0.5) * width + label.offset[0] * this.scale;
+      const y = (-position.y * 0.5 + 0.5) * height + label.offset[1] * this.scale;
+      if (x < -80 || x > width + 80 || y < 80 || y > height + 60) {
+        label.element.style.display = "none";
+        continue;
+      }
+      label.element.style.display = "";
+      label.element.style.transform = `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+    }
+  }
+
+  dispose(): void {
+    this.renderer.setAnimationLoop(null);
+    for (const fn of this.disposeFns) fn();
+    this.disposeFns = [];
+    this.controls.dispose();
+    this.renderer.dispose();
+  }
+}
