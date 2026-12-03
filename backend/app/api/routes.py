@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 
 from app.config import AGENT_MAX_CONCURRENCY
+from app.config import WORKSPACE_DIR
 from app.database.db import SessionLocal
 from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, Message, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
 from app.events.bus import bus, event
@@ -271,13 +274,38 @@ async def task_detail(task_id: str) -> dict[str, Any]:
         tools = db.scalars(
             select(ToolExecution).where(ToolExecution.task_id == task_id).order_by(ToolExecution.created_at)
         ).all()
+        result_payload: dict[str, Any] = {}
+        try:
+            parsed = json.loads(task.result or "{}")
+            if isinstance(parsed, dict):
+                result_payload = parsed
+        except json.JSONDecodeError:
+            pass
+        artifacts = []
+        for item in result_payload.get("deliverables", []):
+            relative = str(item).replace("\\", "/").lstrip("/")
+            candidate = (WORKSPACE_DIR / relative).resolve()
+            if candidate.is_file() and WORKSPACE_DIR.resolve() in candidate.parents:
+                artifacts.append({"name": candidate.name, "path": relative, "url": f"/api/tasks/{task_id}/artifacts/{relative}"})
         return {
             **company.task_dto(task),
+            "artifacts": artifacts,
             "children": [company.task_dto(c) for c in children],
             "tool_executions": [
                 {"id": t.id, "tool": t.tool, "status": t.status, "result": t.result[:1200]} for t in tools
             ],
         }
+
+
+@router.get("/tasks/{task_id}/artifacts/{file_path:path}")
+async def task_artifact(task_id: str, file_path: str) -> FileResponse:
+    with SessionLocal() as db:
+        if not db.get(Task, task_id):
+            raise HTTPException(404, "المهمة غير موجودة")
+    candidate = (WORKSPACE_DIR / file_path).resolve()
+    if WORKSPACE_DIR.resolve() not in candidate.parents or not candidate.is_file():
+        raise HTTPException(404, "الملف غير موجود ضمن مخرجات المهمة")
+    return FileResponse(candidate, filename=candidate.name)
 
 
 @router.post("/tasks/{task_id}/approve")

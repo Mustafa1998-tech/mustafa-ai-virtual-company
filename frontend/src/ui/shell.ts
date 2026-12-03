@@ -16,6 +16,7 @@ type PageTab = "office" | "employees" | "dashboard" | "reports" | "settings";
 interface TaskDetail extends Task {
   children: Task[];
   tool_executions: Array<{ id: string; tool: string; status: string; result: string }>;
+  artifacts?: Array<{ name: string; path: string; url: string }>;
 }
 
 interface ShellCallbacks {
@@ -608,6 +609,7 @@ export class UiShell {
   }
 
   private async openReports(): Promise<void> {
+    const artifacts = "";
     this.openModal(
       `<section class="dialog wide">
         <div class="dialog-head">
@@ -674,6 +676,7 @@ export class UiShell {
               <tbody>${recent || `<tr><td colspan="4" class="empty-line">لا توجد مهام منتهية بعد.</td></tr>`}</tbody>
             </table>
           </div>
+          <div class="detail-block"><h4>الملفات والمخرجات</h4>${artifacts ? `<div class="artifact-list">${artifacts}</div>` : `<p>لا توجد ملفات مرتبطة بهذه المهمة.</p>`}</div>
           <div class="dialog-foot">
             <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
           </div>
@@ -1047,6 +1050,9 @@ export class UiShell {
             <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#93a1ab">${esc(tool.result.slice(0, 80))}</span>
           </div>`,
         )
+        .join("");
+      const artifacts = (task.artifacts ?? [])
+        .map((artifact) => `<div class="artifact-row"><span class="artifact-name">${esc(artifact.name)}</span><a class="btn btn-ghost" href="${esc(artifact.url)}" download>تنزيل</a>${artifact.name.toLowerCase().endsWith(".pdf") ? `<button class="btn btn-ghost" data-action="artifact-preview" data-url="${esc(artifact.url)}" data-name="${esc(artifact.name)}">معاينة</button>` : ""}</div>`)
         .join("");
       const canDecide = task.status === "awaiting_approval";
       this.modal.innerHTML = `
