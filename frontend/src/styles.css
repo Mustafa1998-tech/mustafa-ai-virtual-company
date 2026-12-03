@@ -401,6 +401,43 @@ button {
   letter-spacing: calc(-0.1 * var(--s));
 }
 
+.panel-head-title {
+  display: flex;
+  align-items: center;
+  gap: calc(9 * var(--s));
+  margin-inline-end: auto;
+}
+
+.panel-action {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5 * var(--s));
+  border: 1px solid rgba(47, 226, 141, 0.45);
+  border-radius: calc(9 * var(--s));
+  padding: calc(7 * var(--s)) calc(9 * var(--s));
+  background: rgba(47, 226, 141, 0.12);
+  color: #a8ffd0;
+  font: inherit;
+  font-size: calc(11.5 * var(--s));
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+
+.panel-action svg {
+  width: calc(16 * var(--s));
+  height: calc(16 * var(--s));
+}
+
+.panel-action:hover,
+.panel-action:focus-visible {
+  background: rgba(47, 226, 141, 0.24);
+  border-color: var(--green-bright);
+  outline: none;
+  transform: translateY(-1px);
+}
+
 .panel-head .panel-icon {
   width: calc(23 * var(--s));
   height: calc(23 * var(--s));

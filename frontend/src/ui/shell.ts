@@ -181,8 +181,8 @@ export class UiShell {
 
       <aside class="glass-panel status-panel">
         <div class="panel-head">
-          <h2>حالة الشركة</h2>
-          <span class="live-dot"></span>
+          <div class="panel-head-title"><h2>حالة الشركة</h2><span class="live-dot"></span></div>
+          <button class="panel-action" data-action="employee-open" aria-label="إضافة موظف جديد">${icons.plus}<span>إضافة موظف</span></button>
         </div>
         <div class="stat-list">
           <button class="stat-row" data-action="stat-open" data-stat-key="total"><span class="stat-icon">${icons.users}</span><span class="stat-label">إجمالي الموظفين</span><span class="stat-value" data-stat="total">0</span></button>
