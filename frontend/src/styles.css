@@ -406,6 +406,12 @@ button {
   align-items: center;
   gap: calc(9 * var(--s));
   margin-inline-end: auto;
+  min-width: 0;
+}
+
+.panel-head-title h2 {
+  white-space: nowrap;
+  font-size: calc(18 * var(--s));
 }
 
 .panel-action {

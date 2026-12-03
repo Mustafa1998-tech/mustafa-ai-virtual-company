@@ -403,6 +403,7 @@ export class OfficeScene {
   private updateLabels(): void {
     const width = window.innerWidth;
     const height = window.innerHeight;
+    const placed: Array<{ x: number; y: number }> = [];
     for (const [id, label] of this.labels) {
       const position = this.avatars.getHeadPosition(id, this.projected);
       if (!position) {
@@ -415,13 +416,17 @@ export class OfficeScene {
         continue;
       }
       const x = (position.x * 0.5 + 0.5) * width + label.offset[0] * this.scale;
-      const y = (-position.y * 0.5 + 0.5) * height + label.offset[1] * this.scale;
+      let y = (-position.y * 0.5 + 0.5) * height + label.offset[1] * this.scale;
+      while (placed.some((item) => Math.abs(item.x - x) < 170 * this.scale && Math.abs(item.y - y) < 62 * this.scale)) {
+        y -= 66 * this.scale;
+      }
       if (x < -80 || x > width + 80 || y < 80 || y > height + 60) {
         label.element.style.display = "none";
         continue;
       }
       label.element.style.display = "";
       label.element.style.transform = `translate(-50%, -100%) translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+      placed.push({ x, y });
     }
   }
 
