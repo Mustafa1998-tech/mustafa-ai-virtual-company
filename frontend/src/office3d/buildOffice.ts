@@ -23,6 +23,8 @@ export interface OfficeRefs {
   ownerSeat: SeatAnchor;
   seats: Record<string, SeatAnchor>;
   focusPoints: Record<string, THREE.Vector3>;
+  dynamicWorkstations: Map<string, THREE.Group>;
+  materials: OfficeMaterials;
 }
 
 function place<T extends THREE.Object3D>(object: T, x: number, y: number, z: number, ry = 0): T {
@@ -719,5 +721,23 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
     ownerSeat: { position: new THREE.Vector3(-6.65, 0, -8.03), facing: 0 },
     seats,
     focusPoints,
+    dynamicWorkstations: new Map(),
+    materials,
   };
+}
+
+export function addDynamicWorkstation(refs: OfficeRefs, employeeId: string, x: number, z: number, facing: number): void {
+  if (refs.dynamicWorkstations.has(employeeId)) return;
+  const workstation = makeWorkstation(refs.materials, {
+    x,
+    z,
+    facing,
+    dual: false,
+    kinds: ["dashboard"],
+  });
+  workstation.group.name = `dynamic-workstation-${employeeId}`;
+  refs.group.add(workstation.group);
+  refs.dynamicWorkstations.set(employeeId, workstation.group);
+  refs.seats[employeeId] = workstation.seat;
+  refs.focusPoints[employeeId] = new THREE.Vector3(x, 1.1, z);
 }

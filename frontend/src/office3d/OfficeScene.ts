@@ -3,7 +3,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { Employee, Snapshot } from "../types";
 import { AvatarManager } from "./AvatarManager";
-import { buildOffice, type OfficeRefs } from "./buildOffice";
+import { addDynamicWorkstation, buildOffice, type OfficeRefs } from "./buildOffice";
 import { createMaterials } from "./materials";
 import type { AvatarMode } from "./HumanAvatar";
 
@@ -211,6 +211,11 @@ export class OfficeScene {
   }
 
   applySnapshot(snapshot: Snapshot): void {
+    for (const employee of snapshot.employees) {
+      if (!this.refs.seats[employee.id] && employee.provisioning_status === "ready") {
+        addDynamicWorkstation(this.refs, employee.id, employee.desk.x, employee.desk.z, employee.facing);
+      }
+    }
     this.avatars.applySnapshot(snapshot);
     for (const employee of snapshot.employees) {
       let entry = this.labels.get(employee.id);
@@ -382,8 +387,10 @@ export class OfficeScene {
           this.orbitMode = true;
           this.controls.minDistance = 4.5;
           this.controls.maxDistance = 8.2;
-          this.controls.minPolarAngle = 1.02;
-          this.controls.maxPolarAngle = 1.42;
+          // Give the CEO a genuine all-around inspection view while keeping
+          // the camera above the floor and below the ceiling.
+          this.controls.minPolarAngle = 0.42;
+          this.controls.maxPolarAngle = Math.PI - 0.42;
           this.controls.autoRotateSpeed = 1.6;
           this.controls.autoRotate = true;
         }

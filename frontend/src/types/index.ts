@@ -38,6 +38,11 @@ export interface Employee {
   desk: { x: number; y: number; z: number };
   facing: number;
   responsibilities: string[];
+  department?: string;
+  description?: string;
+  workspace_path?: string;
+  provisioning_status?: string;
+  archived?: boolean;
 }
 
 export interface Task {

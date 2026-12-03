@@ -62,4 +62,7 @@ export const api = {
       body: JSON.stringify({ note }),
     }),
   activity: () => request<import("../types").Activity[]>("/api/activity?limit=80"),
+  hireEmployee: (payload: unknown) => request<import("../types").Employee>("/api/employees", { method: "POST", body: JSON.stringify(payload) }),
+  skills: () => request<Array<{ id: string; name: string; description: string; version: string; category: string }>>("/api/skills"),
+  workstations: () => request<Array<Record<string, unknown>>>("/api/office/workstations"),
 };

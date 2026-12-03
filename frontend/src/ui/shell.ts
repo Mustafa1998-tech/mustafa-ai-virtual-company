@@ -11,7 +11,7 @@ import type {
 } from "../types";
 import { icons } from "../components/icons";
 
-type PageTab = "office" | "dashboard" | "reports" | "settings";
+type PageTab = "office" | "employees" | "dashboard" | "reports" | "settings";
 
 interface TaskDetail extends Task {
   children: Task[];
@@ -225,6 +225,8 @@ export class UiShell {
 
       <button class="mission-cta" data-action="mission-open">${icons.plus}<span>توجيه جديد</span></button>
 
+      <button class="mission-cta" data-action="employee-open" style="bottom:calc(128 * var(--s));">${icons.users}<span>إدارة الموظفين</span></button>
+
       <div class="camera-rail">
         <button class="camera-btn" data-action="camera" data-camera="home" title="إعادة ضبط الكاميرا">${icons.zoomHome}</button>
         <button class="camera-btn" data-action="camera" data-camera="orbit" title="دوران 360 درجة">${icons.orbit}</button>
@@ -246,7 +248,9 @@ export class UiShell {
       const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
       if (!target) return;
       const action = target.dataset.action;
-      if (action === "nav") {
+      if (action === "employee-open") {
+        this.openEmployees();
+      } else if (action === "nav") {
         this.openPage((target.dataset.tab as PageTab) ?? "office");
       } else if (action === "control") {
         const control = target.dataset.control as "pause" | "resume" | "stop";
@@ -284,6 +288,8 @@ export class UiShell {
         this.closeModal();
       } else if (action === "mission-open") {
         this.openMission();
+      } else if (action === "hire-open") {
+        void this.openHireEmployee();
       } else if (action === "close-drawer") {
         this.closeDrawer();
       } else if (action === "confirm-yes") {
@@ -466,9 +472,38 @@ export class UiShell {
       return;
     }
     if (!this.state) return;
-    if (tab === "dashboard") this.openDashboard();
+    if (tab === "employees") this.openEmployees();
+    else if (tab === "dashboard") this.openDashboard();
     else if (tab === "reports") void this.openReports();
     else this.openSettings();
+  }
+
+  private openEmployees(): void {
+    const employees = this.state?.employees ?? [];
+    const rows = employees.map((employee) => `<div class="mini-task"><span class="mini-title">${esc(employee.name)} · ${esc(employee.title)}</span>${this.employeePill(employee)}<button class="btn btn-ghost" data-action="employee-open" data-id="${esc(employee.id)}">تفاصيل</button></div>`).join("");
+    this.openModal(`<section class="dialog" data-page="employees"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">إدارة الموظفين</h2><div class="dialog-sub">الموظفون الافتراضيون وحالات التجهيز</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="dialog-foot" style="justify-content:flex-start"><button class="btn btn-primary" data-action="hire-open">${icons.plus}<span>إضافة موظف جديد</span></button></div>${rows || `<div class="empty-line">لا يوجد موظفون.</div>`}</div></section>`);
+    this.modal?.addEventListener("click", (event) => { if ((event.target as HTMLElement).closest("[data-action=hire-open]")) void this.openHireEmployee(); });
+  }
+
+  private openHireEmployee(): void {
+    const models = this.state?.system.models ?? [];
+    this.openModal(`<section class="dialog" data-page="hire"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">تعيين موظف جديد</h2><div class="dialog-sub">سيتم تجهيز الوكيل والمكتب تلقائيًا</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><form id="hire-form" class="dialog-body"><div class="field"><label>اسم الموظف</label><input name="name" required placeholder="أحمد" /></div><div class="field"><label>الاسم بالإنجليزية</label><input name="name_en" placeholder="Ahmed" /></div><div class="field"><label>المسمى الوظيفي</label><input name="job_title" required placeholder="محلل بيانات" /></div><div class="field"><label>القسم</label><input name="department" required placeholder="Data & Analytics" /></div><div class="field"><label>نموذج Ollama</label><select name="model" required>${models.map((model) => `<option value="${esc(model.name)}">${esc(model.name)}</option>`).join("")}</select></div><div class="field"><label>المهارة بصيغة Markdown</label><textarea name="skill" rows="6" placeholder="---\nname: data-analysis\ndescription: Data analysis\n---\n# Responsibilities"></textarea></div><div class="dialog-foot"><button class="btn btn-primary" type="submit" id="hire-submit">تعيين الموظف</button><button class="btn btn-ghost" type="button" data-action="close-modal">إلغاء</button></div></form></section>`);
+    this.overlay.querySelector<HTMLFormElement>("#hire-form")?.addEventListener("submit", (event) => { event.preventDefault(); void this.submitHire(event.currentTarget as HTMLFormElement); });
+    if (models.length === 0) {
+      void api.models().then((result) => {
+        const select = this.overlay.querySelector<HTMLSelectElement>('#hire-form select[name="model"]');
+        if (select) select.innerHTML = result.models.map((model) => `<option value="${esc(model.name)}">${esc(modelLabel(model.name))}</option>`).join("");
+      }).catch(() => undefined);
+    }
+  }
+
+  private async submitHire(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const content = String(data.get("skill") ?? "").trim();
+    const payload = { name: String(data.get("name") ?? "").trim(), name_en: String(data.get("name_en") ?? "").trim(), job_title: String(data.get("job_title") ?? "").trim(), department: String(data.get("department") ?? "").trim(), model: String(data.get("model") ?? ""), avatar_key: "businessman", permissions: ["read_workspace_file"], skills: content ? [{ filename: "employee-skill.md", content }] : [] };
+    const submit = form.querySelector<HTMLButtonElement>("#hire-submit");
+    if (submit) submit.disabled = true;
+    try { const employee = await api.hireEmployee(payload); this.toast(`تم تجهيز ${employee.name} ومكتبه ثلاثي الأبعاد`, "success", 6000); this.closeModal(); await this.callbacks.onChanged(); } catch (error) { this.toast(error instanceof Error ? error.message : "تعذر تعيين الموظف", "error", 7000); if (submit) submit.disabled = false; }
   }
 
   private openDashboard(): void {
