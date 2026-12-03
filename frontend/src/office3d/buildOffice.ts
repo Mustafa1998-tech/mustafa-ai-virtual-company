@@ -731,8 +731,22 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
   };
 }
 
-export function addDynamicWorkstation(refs: OfficeRefs, employeeId: string, x: number, z: number, facing: number): void {
+export function addDynamicWorkstation(refs: OfficeRefs, employeeId: string, x: number, z: number, facing: number, privateOffice = false): void {
   if (refs.dynamicWorkstations.has(employeeId)) return;
+  if (privateOffice) {
+    const enclosure = new THREE.Group();
+    enclosure.name = `private-office-${employeeId}`;
+    addGlassWall(enclosure, refs.materials, "x", -1.9, -1.6, 1.6, 2.7);
+    addGlassWall(enclosure, refs.materials, "x", 1.9, -1.6, 1.6, 2.7);
+    addGlassWall(enclosure, refs.materials, "z", -1.6, -1.9, 1.9, 2.7);
+    addGlassWall(enclosure, refs.materials, "z", 1.6, -1.9, 0.35, 2.7);
+    rounded(enclosure, refs.materials.rug, 3.5, 0.025, 2.8, 0.12, 0, 0.02, 0);
+    const light = new THREE.PointLight(0xffd39a, 1.1, 5, 2);
+    light.position.set(0, 2.5, 0);
+    enclosure.add(light);
+    enclosure.position.set(x, 0, z);
+    refs.group.add(enclosure);
+  }
   const workstation = makeWorkstation(refs.materials, {
     x,
     z,

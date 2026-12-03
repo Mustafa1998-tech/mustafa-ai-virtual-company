@@ -213,7 +213,7 @@ export class OfficeScene {
   applySnapshot(snapshot: Snapshot): void {
     for (const employee of snapshot.employees) {
       if (!this.refs.seats[employee.id] && employee.provisioning_status === "ready") {
-        addDynamicWorkstation(this.refs, employee.id, employee.desk.x, employee.desk.z, employee.facing);
+        addDynamicWorkstation(this.refs, employee.id, employee.desk.x, employee.desk.z, employee.facing, employee.office_type === "private");
       }
     }
     this.avatars.applySnapshot(snapshot);
