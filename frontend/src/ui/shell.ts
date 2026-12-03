@@ -311,6 +311,9 @@ export class UiShell {
         const id = target.dataset.id;
         const onBreak = target.dataset.on === "true";
         if (id) void this.toggleBreak(id, !onBreak);
+      } else if (action === "employee-delete") {
+        const id = target.dataset.id;
+        if (id) void this.archiveEmployee(id);
       } else if (action === "task-approve") {
         const id = target.dataset.id;
         if (id) void this.decideTask(id, true);
@@ -936,6 +939,9 @@ export class UiShell {
           <div class="drawer-section-title">${icons.wave}<span>النشاط</span></div>
           <div>${activities || `<div class="empty-line">لا يوجد نشاط مسجل.</div>`}</div>
         </div>
+        <div class="drawer-section drawer-danger-zone">
+          <button class="btn btn-danger" data-action="employee-delete" data-id="${esc(detail.id)}">حذف الموظف وتحرير مكتبه</button>
+        </div>
       </div>`;
     this.overlay.appendChild(drawer);
   }
@@ -958,6 +964,25 @@ export class UiShell {
     this.drawerId = null;
     this.removeDrawer();
     if (hadDrawer) this.callbacks.onSelectionCleared?.();
+  }
+
+  private async archiveEmployee(id: string): Promise<void> {
+    const employee = this.state?.employees.find((item) => item.id === id);
+    const confirmed = await this.confirmAction(
+      "حذف الموظف",
+      `سيتم إخفاء ${employee?.name ?? "الموظف"} وتحرير مكتبه. هل تريد المتابعة؟`,
+      "حذف الموظف",
+      "danger",
+    );
+    if (!confirmed) return;
+    try {
+      await api.archiveEmployee(id);
+      this.closeDrawer();
+      this.toast("تم حذف الموظف وتحرير مكتبه", "success");
+      await this.callbacks.onChanged();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حذف الموظف", "error");
+    }
   }
 
   async openTask(id: string): Promise<void> {

@@ -23,6 +23,7 @@ export const api = {
   state: () => request<import("../types").Snapshot>("/api/state"),
   health: () => request<Record<string, unknown>>("/api/health"),
   employee: (id: string) => request<import("../types").EmployeeDetail>(`/api/employees/${id}`),
+  archiveEmployee: (id: string) => request<{ ok: boolean }>(`/api/employees/${id}/archive`, { method: "POST" }),
   models: () =>
     request<{ ollama: Record<string, unknown>; models: import("../types").OllamaModel[] }>("/api/models"),
   createMission: (payload: { title: string; description: string; acceptance: string }) =>
