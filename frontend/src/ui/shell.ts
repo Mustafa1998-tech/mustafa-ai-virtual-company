@@ -328,6 +328,9 @@ export class UiShell {
       if (form.id === "mission-form") {
         event.preventDefault();
         void this.submitMission(form);
+      } else if (form.id === "employee-message-form") {
+        event.preventDefault();
+        void this.sendEmployeeMessage(form);
       }
     });
 
@@ -942,6 +945,13 @@ export class UiShell {
         <div class="drawer-section drawer-danger-zone">
           <button class="btn btn-danger" data-action="employee-delete" data-id="${esc(detail.id)}">حذف الموظف وتحرير مكتبه</button>
         </div>
+        <div class="drawer-section">
+          <div class="drawer-section-title">${icons.message}<span>مراسلة الموظف وتكليفه</span></div>
+          <form id="employee-message-form" data-recipient="${esc(detail.id)}">
+            <textarea name="content" rows="3" required placeholder="اكتب له المطلوب: أصلح المهام الفاشلة واشرح سبب الخطأ..."></textarea>
+            <button class="btn btn-primary" type="submit">إرسال الرسالة وتنفيذ المطلوب</button>
+          </form>
+        </div>
       </div>`;
     this.overlay.appendChild(drawer);
   }
@@ -982,6 +992,24 @@ export class UiShell {
       await this.callbacks.onChanged();
     } catch (error) {
       this.toast(error instanceof Error ? error.message : "تعذر حذف الموظف", "error");
+    }
+  }
+
+  private async sendEmployeeMessage(form: HTMLFormElement): Promise<void> {
+    const content = String(new FormData(form).get("content") ?? "").trim();
+    const recipientId = form.dataset.recipient;
+    if (!content || !recipientId) return;
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      await api.sendMessage({ recipient_id: recipientId, content });
+      form.reset();
+      this.toast("تم إرسال الرسالة وتحويلها إلى مهمة للموظف", "success");
+      await this.callbacks.onChanged();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إرسال الرسالة", "error");
+    } finally {
+      if (submit) submit.disabled = false;
     }
   }
 

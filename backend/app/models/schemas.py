@@ -22,6 +22,12 @@ class MeetingCreate(BaseModel):
     participants: list[str] = Field(default_factory=list)
 
 
+class MessageCreate(BaseModel):
+    sender_id: str = "ceo"
+    recipient_id: str = Field(min_length=1, max_length=40)
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class TaskDecision(BaseModel):
     note: str = ""
 

@@ -11,7 +11,7 @@ from app.config import AGENT_MAX_CONCURRENCY
 from app.database.db import SessionLocal
 from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, Message, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
 from app.events.bus import bus, event
-from app.models.schemas import BreakUpdate, HireEmployeeRequest, MeetingCreate, MissionCreate, ModelUpdate, TaskDecision
+from app.models.schemas import BreakUpdate, HireEmployeeRequest, MeetingCreate, MessageCreate, MissionCreate, ModelUpdate, TaskDecision
 from app.services.company import company
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
@@ -350,6 +350,29 @@ async def messages(limit: int = 50) -> list[dict[str, Any]]:
             }
             for m in rows
         ]
+
+
+@router.post("/messages", status_code=201)
+async def send_message(body: MessageCreate) -> dict[str, Any]:
+    with SessionLocal() as db:
+        recipient = db.get(Employee, body.recipient_id)
+        if not recipient or recipient.archived:
+            raise HTTPException(404, "الموظف المستلم غير موجود")
+    task = company.create_task(
+        title=f"رسالة من {body.sender_id}: {body.content[:80]}",
+        description=body.content,
+        acceptance="الرد على الرسالة وتنفيذ المطلوب إن وُجد",
+        assigned_to=body.recipient_id,
+        created_by=body.sender_id,
+        priority=1,
+    )
+    with SessionLocal() as db:
+        message = Message(sender_id=body.sender_id, recipient_id=body.recipient_id, task_id=task.id, content=body.content)
+        db.add(message)
+        db.commit()
+        db.refresh(message)
+    await company.assign_task(task, message=f"رسالة جديدة من {body.sender_id}")
+    return {"id": message.id, "task_id": task.id, "recipient_id": body.recipient_id, "content": body.content}
 
 
 # ------------------------------------------------------------------------ controls

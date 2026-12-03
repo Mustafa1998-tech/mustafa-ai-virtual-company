@@ -24,6 +24,8 @@ export const api = {
   health: () => request<Record<string, unknown>>("/api/health"),
   employee: (id: string) => request<import("../types").EmployeeDetail>(`/api/employees/${id}`),
   archiveEmployee: (id: string) => request<{ ok: boolean }>(`/api/employees/${id}/archive`, { method: "POST" }),
+  sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string }) =>
+    request<{ id: string; task_id: string }>("/api/messages", { method: "POST", body: JSON.stringify(payload) }),
   models: () =>
     request<{ ollama: Record<string, unknown>; models: import("../types").OllamaModel[] }>("/api/models"),
   createMission: (payload: { title: string; description: string; acceptance: string }) =>
