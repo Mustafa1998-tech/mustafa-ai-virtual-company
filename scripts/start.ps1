@@ -18,10 +18,10 @@ if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
 
 Write-Host "Starting Mustafa AI Virtual Company..." -ForegroundColor Green
 Write-Host "Backend:  http://127.0.0.1:8000"
-Write-Host "Frontend: http://127.0.0.1:5174"
+Write-Host "Frontend: http://127.0.0.1:5173"
 
 $backendCmd = "Set-Location '$backend'; & '$venvPython' -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
-$frontendCmd = "Set-Location '$frontend'; npm run dev -- --host 127.0.0.1 --port 5174"
+$frontendCmd = "Set-Location '$frontend'; npm run dev"
 
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
 Start-Sleep -Seconds 2

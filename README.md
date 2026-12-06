@@ -11,6 +11,22 @@
 - تشغيل وكلاء حقيقي عبر Ollama المحلي مع أدوات مقيدة ومساحة عمل محصورة.
 - لوحة حالة، مهام، نشاط مباشر، نماذج Ollama، تحكم Pause/Resume/Stop، ودرج تفاصيل الموظف.
 
+## حالة المشروع
+
+| البند | الحالة |
+|---|---|
+| 3D Office + لوحات إدارة | ✅ يعمل |
+| تنفيذ وكلاء حقيقي عبر Ollama | ✅ يعمل |
+| توظيف ديناميكي + صلاحيات + مهارات | ✅ يعمل |
+| تفويض مهام بين الموظفين | 🟡 موجود (MVP) بلا Orchestrator منفصل |
+| Agent Harness موحد | 🟡 مدمج داخل `backend/app/agents/runner.py` |
+| تخطيط واعتماديات وجدولة | ❌ غير موجود |
+| ذاكرة طويلة المدى / RAG | ❌ غير موجود |
+| Workflow Engine | ❌ غير موجود |
+| اختبارات Backend | ✅ 35 اختباراً تمر |
+
+الخطة التفصيلية في [`docs/roadmap/master-roadmap.md`](docs/roadmap/master-roadmap.md).
+
 ## المتطلبات
 
 - Windows
@@ -46,10 +62,10 @@ pip install -r requirements.txt
 ```powershell
 cd "mustafa-ai-virtual-company\frontend"
 npm install
-npm run dev -- --host 127.0.0.1 --port 5174
+npm run dev
 ```
 
-افتح: `http://127.0.0.1:5174/`
+افتح: `http://127.0.0.1:5173/`
 
 ### تشغيل عبر السكربت
 
@@ -71,10 +87,29 @@ cd "mustafa-ai-virtual-company\backend"
 mustafa-ai-virtual-company/
   assets/                # GLB characters, fonts, favicon
   backend/               # FastAPI, agents, tools, DB, tests
-  docs/                  # design spec, screenshots
+  docs/                  # architecture, roadmap, design spec, screenshots
   frontend/              # Vite + TypeScript + Three.js UI
   scripts/               # start scripts
 ```
+
+## التوثيق المعماري
+
+المرجع الملزم لأي تطوير لاحق:
+
+| الوثيقة | المحتوى |
+|---|---|
+| [`docs/architecture/overview.md`](docs/architecture/overview.md) | نظرة معمارية، المبادئ، فصل Harness/Orchestrator/Workflow، خريطة الوثائق |
+| [`docs/architecture/component-architecture.md`](docs/architecture/component-architecture.md) | المكونات الحالية والمستهدفة وقواعد الاعتماد وخطة الاستخراج التدريجي |
+| [`docs/architecture/agent-harness.md`](docs/architecture/agent-harness.md) | تصميم Harness الموحد ودورة حياة الوكيل وحزم عمل Phase 2 |
+| [`docs/architecture/multi-agent-orchestration.md`](docs/architecture/multi-agent-orchestration.md) | التخطيط والتوزيع والاعتماديات والتجميع |
+| [`docs/architecture/security-governance.md`](docs/architecture/security-governance.md) | الثغرات الحالية والضوابط المطلوبة وحدود الاستقلالية |
+| [`docs/architecture/adr/`](docs/architecture/adr/) | القرارات المعمارية (Modular Monolith، فصل المكونات، Local-first، Strangler) |
+| [`docs/roadmap/master-roadmap.md`](docs/roadmap/master-roadmap.md) | خارطة المراحل 0–7 وبوابات القبول |
+| [`docs/roadmap/phase-2.md`](docs/roadmap/phase-2.md) | خطة Agent Harness والضوابط الأمنية العاجلة |
+| [`docs/gap-analysis.md`](docs/gap-analysis.md) | مصفوفة الفجوة بين الحالي والمستهدف، مرتبة بالمخاطر |
+| [`docs/test-strategy.md`](docs/test-strategy.md) | هرم الاختبار، Fake Ollama، اختبارات الأمان |
+| [`docs/design-specification.md`](docs/design-specification.md) | مواصفات الواجهة البصرية |
+| [`docs/ASSETS_LICENSES.md`](docs/ASSETS_LICENSES.md) | تراخيص الأصول |
 
 ## الأمان والقيود
 
@@ -83,6 +118,16 @@ mustafa-ai-virtual-company/
 - استدعاءات الأدوات تُسجل في قاعدة البيانات.
 - الإجراءات الحساسة/المدمرة تتطلب موافقة حسب سياسة الأدوات.
 - التطبيق محلي فقط: لا Cloud AI، لا Claude API.
+
+### قيود أمنية معروفة (قبل التشغيل اليومي)
+
+هذه القيود موثقة في [`docs/architecture/security-governance.md`](docs/architecture/security-governance.md) ومعالِجتها ضمن Phase 2:
+
+- عزل مساحة العمل لكل موظف غير مفروض بعد؛ الوكيل يرى جذر `backend/workspace` بالكامل.
+- لا توجد مصادقة على `/api`؛ أي عملية محلية تستطيع التحكم بالشركة.
+- `run_tests` يشغّل pytest داخل مساحة العمل، وهو تنفيذ كود فعلي.
+- سجل التدقيق يُحذف مع المهمة، ولا يوجد سجل append-only بعد.
+- `http_check` يستطيع قراءة أي واجهة محلية بدون صلاحيات الموظف.
 
 ## الكاميرا
 
