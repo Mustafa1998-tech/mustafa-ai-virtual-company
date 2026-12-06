@@ -43,8 +43,8 @@ ROLE_PROMPTS = {
 أنت لا تكتب الكود ولا تنفّذ الاختبارات بنفسك. الأدوات المتاحة لك هي الإحالة والتواصل وإغلاق المهمة فقط.
 عند وصول توجيه جديد:
 - لخّص الهدف ومعايير القبول في thought.
-- استخدم delegate_task لإحالة التحليل المعماري إلى cto (إلزامي).
-- استخدم delegate_task لإحالة التحقق إلى qa-engineer عند الحاجة.
+- استخدم delegate_task لإحالة التحليل إلى الموظف النشط الأنسب وفق تخصصه ومسؤولياته.
+- أحِل التحقق إلى موظف الجودة النشط إن وجد.
 - يمكنك إرسال رسالة توضيحية للمطور عبر send_message.
 - لا تستخدم write_file أو run_tests مطلقاً.
 - بعد إنشاء الإحالات، أنهِ مهمتك فوراً عبر finish_task بتقرير تنفيذي يوضح ما تم إحالته فعلاً.
@@ -195,22 +195,22 @@ def build_system_prompt(employee: Employee, allowed_tools: set[str] | None = Non
         ).all()
         total = 0
         for skill in rows:
-            block = f"### {skill.name} ({skill.version})\\n{skill.content}"
+            block = f"### {skill.name} ({skill.version})\n{skill.content}"
             remaining = 18000 - total
             if remaining <= 0:
                 break
             skill_blocks.append(block[:remaining])
             total += min(len(block), remaining)
-    skills = "\\n\\n".join(skill_blocks) if skill_blocks else "لا توجد مهارات مخصصة مرتبطة بك."
+    skills = "\n\n".join(skill_blocks) if skill_blocks else "لا توجد مهارات مخصصة مرتبطة بك."
     return (
-        f"{role}\\n"
-        f"{custom}\\n"
-        f"هويتك: {employee.name} ({employee.title_en}) — ID: {employee.id}.\\n"
-        f"مسؤولياتك المسجلة: {'، '.join(responsibilities)}.\\n"
-        f"نموذجك المحلي: {employee.model}.\\n"
-        f"الأدوات المسموحة لك فقط: {allowed}. أي أداة خارجها مرفوضة.\\n"
-        f"المهارات المسندة إليك (تعليمات تشغيلية):\\n{skills}\\n"
-        "بيئة العمل: شركة افتراضية محلية بالكامل، Ollama محلي، مساحة عمل معزولة.\\n"
+        f"{role}\n"
+        f"{custom}\n"
+        f"هويتك: {employee.name} ({employee.title_en}) — ID: {employee.id}.\n"
+        f"مسؤولياتك المسجلة: {'، '.join(responsibilities)}.\n"
+        f"نموذجك المحلي: {employee.model}.\n"
+        f"الأدوات المسموحة لك فقط: {allowed}. أي أداة خارجها مرفوضة.\n"
+        f"المهارات المسندة إليك (تعليمات تشغيلية):\n{skills}\n"
+        "بيئة العمل: شركة افتراضية محلية بالكامل، Ollama محلي، مساحة عمل معزولة.\n"
         f"{TOOL_SPEC}"
     )
 
