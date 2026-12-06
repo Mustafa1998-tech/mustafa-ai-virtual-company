@@ -52,7 +52,7 @@ export interface Task {
   title: string;
   description: string;
   acceptance: string;
-  status: "queued" | "running" | "completed" | "failed" | "awaiting_approval" | string;
+  status: "queued" | "running" | "completed" | "failed" | "awaiting_approval" | "cancelled" | string;
   priority: number;
   assigned_to: string | null;
   created_by: string;
@@ -64,6 +64,40 @@ export interface Task {
   created_at: string | null;
   started_at: string | null;
   completed_at: string | null;
+}
+
+export interface PendingAction {
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface Meeting {
+  id: string;
+  title: string;
+  participants: string[];
+  agenda: string;
+  minutes: string;
+  started_at: string | null;
+  ended_at: string | null;
+  active: boolean;
+}
+
+export interface CompanySettings {
+  max_steps: number;
+  temperature: number;
+  num_ctx: number;
+  max_concurrency: number;
+  reports_limit: number;
+  auto_recover: boolean;
+}
+
+export interface Artifact {
+  name: string;
+  path: string;
+  size: number;
+  task_id: string;
+  task_title?: string;
+  url: string;
 }
 
 export interface Activity {
@@ -123,7 +157,8 @@ export interface Snapshot {
   current_tasks: Task[];
   activities: Activity[];
   messages: Message[];
-  meetings: Array<{ id: string; title: string; participants: string[] }>;
+  meetings: Meeting[];
+  settings?: CompanySettings;
   stats: Stats;
   system: SystemInfo;
 }
@@ -136,9 +171,58 @@ export interface EmployeeDetail extends Employee {
     id: string;
     tool: string;
     status: string;
+    requires_approval?: boolean;
+    approved?: boolean;
     result: string;
     created_at: string;
   }>;
+  skills: Array<{ id: string; name: string; description: string; version: string; category: string }>;
+  permissions: Array<{ tool_name: string; permission_level: string }>;
+  effective_tools: string[];
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  category: string;
+  content?: string;
+}
+
+export interface ToolInfo {
+  name: string;
+  description: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  task_id: string | null;
+  tool: string;
+  status: string;
+  requires_approval: boolean;
+  approved: boolean;
+  args: Record<string, unknown>;
+  result: string;
+  created_at: string;
+}
+
+export interface AuditResponse {
+  total: number;
+  items: AuditEntry[];
+}
+
+export interface BackupInfo {
+  name: string;
+  size: number;
+  created_at: string;
+}
+
+export interface SettingsResponse {
+  values: CompanySettings;
+  limits: Record<string, { min?: number; max?: number; type: string }>;
 }
 
 export interface LiveEvent {
@@ -160,5 +244,7 @@ export interface ReportData {
     latest: Task | null;
   }>;
   recent: Task[];
+  artifacts: Artifact[];
   totals: { completed: number; failed: number };
+  filters: { start: string | null; end: string | null; employee_id: string | null };
 }

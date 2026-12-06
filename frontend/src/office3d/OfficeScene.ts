@@ -212,12 +212,18 @@ export class OfficeScene {
 
   applySnapshot(snapshot: Snapshot): void {
     for (const employee of snapshot.employees) {
+      if (employee.archived) continue;
       if (!this.refs.seats[employee.id] && employee.provisioning_status === "ready") {
         addDynamicWorkstation(this.refs, employee.id, employee.desk.x, employee.desk.z, employee.facing, employee.office_type === "private");
       }
     }
     this.avatars.applySnapshot(snapshot);
     for (const employee of snapshot.employees) {
+      if (employee.archived) {
+        this.labels.get(employee.id)?.element.remove();
+        this.labels.delete(employee.id);
+        continue;
+      }
       let entry = this.labels.get(employee.id);
       if (!entry) {
         entry = this.createLabel(employee.id, employee.name, `(${employee.title_en})`, false);
@@ -387,10 +393,10 @@ export class OfficeScene {
           this.orbitMode = true;
           this.controls.minDistance = 4.5;
           this.controls.maxDistance = 8.2;
-          // Give the CEO a genuine all-around inspection view while keeping
-          // the camera above the floor and below the ceiling.
-          this.controls.minPolarAngle = 0.42;
-          this.controls.maxPolarAngle = Math.PI - 0.42;
+          // The camera orbits a full 360° around the office at seated eye
+          // height, always staying above the floor and below the ceiling.
+          this.controls.minPolarAngle = 0.38;
+          this.controls.maxPolarAngle = Math.PI / 2 - 0.08;
           this.controls.autoRotateSpeed = 1.6;
           this.controls.autoRotate = true;
         }

@@ -4,29 +4,24 @@ import json
 
 from app.database.models import Employee, Task
 
-TOOL_SPEC = """
-الأدوات المسموحة (اختر أداة واحدة فقط في كل خطوة):
-1. delegate_task  args: {"assignee": "cto|developer|qa-engineer|ceo-assistant", "title": "...", "description": "...", "acceptance": "..."}
-   ينشئ مهمة حقيقية جديدة لزميل. استخدمه عندما تكون المهمة من اختصاص زميل.
-2. send_message   args: {"to": "cto|developer|qa-engineer|ceo-assistant", "content": "..."}
-   رسالة عمل حقيقية تُسجَّل وتظهر في sجل التواصل.
-3. write_file     args: {"path": "relative/path.py", "content": "..."}
-   يكتب ملفاً داخل مساحة العمل المعزولة فقط. ممنوع المسارات المطلقة أو ..
-4. read_file      args: {"path": "relative/path.py"}
-5. list_files     args: {"path": "."}
-6. run_tests      args: {"path": "."}
-   يشغّل pytest داخل مساحة العمل فقط (أمر ثابت، بلا shell).
-7. http_check     args: {"url": "http://127.0.0.1:8000/api/health"}
-   فحص endpoints محلية فقط.
-8. request_approval args: {"action": "...", "reason": "..."}
-   لأي عملية حساسة أو مدمرة. لا تُنفَّذ قبل موافقة المدير التنفيذي.
-9. finish_task    args: {"summary": "...", "deliverables": ["..."], "verification": "..."}
-   تُستخدم فقط بعد تنفيذ العمل فعلياً أو بعد إحالة حقيقية موثقة.
+TOOL_DESCRIPTIONS = {
+    "delegate_task": 'args: {"assignee": "<id أو اسم زميل>", "title": "...", "description": "...", "acceptance": "..."}\n   ينشئ مهمة حقيقية جديدة لزميل مختص ثم تبدأ في الطابور.',
+    "send_message": 'args: {"to": "<id أو اسم زميل>", "content": "..."}\n   رسالة عمل حقيقية تُسجَّل وتظهر في سجل التواصل.',
+    "write_file": 'args: {"path": "relative/path.py", "content": "..."}\n   يكتب ملفاً داخل مساحة العمل المعزولة فقط. ممنوع المسارات المطلقة أو ..',
+    "read_file": 'args: {"path": "relative/path.py"}',
+    "list_files": 'args: {"path": "."}',
+    "run_tests": 'args: {"path": "."}\n   يشغّل pytest داخل مساحة العمل فقط (أمر ثابت، بلا shell).',
+    "http_check": 'args: {"url": "http://127.0.0.1:8000/api/health"}\n   فحص endpoints محلية فقط.',
+    "request_approval": 'args: {"action": "...", "reason": "...", "tool": "write_file", "args": {...}}\n   يوقف مهمتك حتى يقرر المدير التنفيذي. إن حددت tool وargs فسيُنفَّذ الإجراء تلقائياً بعد الموافقة.',
+    "finish_task": 'args: {"summary": "...", "deliverables": ["..."], "verification": "..."}\n   تُستخدم فقط بعد تنفيذ العمل فعلياً أو بعد إحالة حقيقية موثقة.',
+}
 
+STRICT_RULES = """
 قواعد صارمة:
 - لا تقل إن مهمة اكتملت إن لم تنفّذها أو تحقّق منها.
 - لا تخترع نتائج ملفات أو اختبارات.
-- إن لم تكن المهمة من تخصصك، أحلها عبر delegate_task.
+- لا تستخدم أداة غير مذكورة في قائمتك؛ سيُرفض الاستدعاء ويُسجَّل.
+- إن لم تكن المهمة من تخصصك، أحلها عبر delegate_task إن كانت متاحة، أو أبلغ بذلك في finish_task.
 - اكتب تقريرك النهائي داخل finish_task.summary بالعربية.
 - أعد JSON صالحاً فقط بهذا الشكل:
 {
@@ -35,6 +30,33 @@ TOOL_SPEC = """
   "say": "جملة قصيرة تُقال للفريق (اختياري)"
 }
 """
+
+
+def tool_spec(allowed: set[str], directory: str = "") -> str:
+    lines = ["الأدوات المسموحة لدورك الآن (اختر أداة واحدة فقط في كل خطوة):"]
+    index = 1
+    for name in (
+        "delegate_task",
+        "send_message",
+        "write_file",
+        "read_file",
+        "list_files",
+        "run_tests",
+        "http_check",
+        "request_approval",
+        "finish_task",
+    ):
+        if name not in allowed:
+            continue
+        lines.append(f"{index}. {name}  {TOOL_DESCRIPTIONS[name]}")
+        index += 1
+    if not allowed:
+        lines.append("لا توجد أدوات تنفيذ مسموحة. يجب أن تُغلق المهمة عبر finish_task فقط.")
+    if "delegate_task" in allowed:
+        lines.append("")
+        lines.append("الزملاء المتاحون للإحالة (استخدم id أو الاسم حرفياً):")
+        lines.append(directory or "لا يوجد زملاء متاحون حالياً.")
+    return "\n".join(lines) + "\n" + STRICT_RULES
 
 ROLE_PROMPTS = {
     "ceo-assistant": """
@@ -177,29 +199,51 @@ EMPLOYEE_SEED = [
 ]
 
 
-def build_system_prompt(employee: Employee) -> str:
+def build_system_prompt(
+    employee: Employee,
+    *,
+    allowed: set[str] | None = None,
+    directory: str = "",
+    skills: list[str] | None = None,
+) -> str:
     responsibilities = json.loads(employee.responsibilities or "[]")
-    role = ROLE_PROMPTS.get(employee.id, "أنت موظف في شركة Mustafa AI Virtual Company.")
-    allowed = ", ".join(sorted(ALLOWED_TOOLS.get(employee.id, set())))
+    role = ROLE_PROMPTS.get(employee.id) or employee.system_prompt or (
+        f"أنت {employee.name}، {employee.title} في شركة Mustafa AI Virtual Company."
+    )
+    allowed_set = set(allowed or ALLOWED_TOOLS.get(employee.id, set()))
+    skill_block = ""
+    if skills:
+        skill_block = "\nمهاراتك المسجلة (التزم بها):\n" + "\n\n".join(skills) + "\n"
+    department = employee.department or "غير محددة"
+    coordinator = "مدير/قائد فريق" if employee.is_manager else "عضو فريق"
     return (
         f"{role}\n"
         f"هويتك: {employee.name} ({employee.title_en}) — ID: {employee.id}.\n"
-        f"مسؤولياتك المسجلة: {'، '.join(responsibilities)}.\n"
+        f"القسم: {department}. الصفة: {coordinator}.\n"
+        f"مسؤولياتك المسجلة: {'، '.join(responsibilities) if responsibilities else 'حسب تخصصك'}.\n"
         f"نموذجك المحلي: {employee.model}.\n"
-        f"الأدوات المسموحة لدورك فقط: {allowed}. أي أداة خارجها مرفوضة.\n"
+        f"الأدوات المسموحة لدورك فقط: {', '.join(sorted(allowed_set)) or 'لا شيء'}. أي أداة خارجها مرفوضة.\n"
+        f"{skill_block}"
         "بيئة العمل: شركة افتراضية محلية بالكامل، Ollama محلي، مساحة عمل معزولة.\n"
-        f"{TOOL_SPEC}"
+        f"{tool_spec(allowed_set, directory)}"
     )
 
 
-def build_user_prompt(task: Task, *, employee_id: str, context_block: str, tool_results: list[str]) -> str:
+def build_user_prompt(
+    task: Task,
+    *,
+    employee_id: str,
+    context_block: str,
+    tool_results: list[str],
+    max_steps: int = 7,
+) -> str:
     parts = [
         f"المهمة الحالية: {task.title}",
         f"الوصف: {task.description or '—'}",
         f"معايير القبول: {task.acceptance or 'غير محددة'}",
         f"مُنشئ المهمة: {task.created_by}",
         f"رقم المهمة: {task.id}",
-        f"الجولة: {len(tool_results) + 1} من 6",
+        f"الجولة: {len(tool_results) + 1} من {max_steps}",
         "",
         "سياق الشركة والمهام المرتبطة:",
         context_block or "لا يوجد سياق إضافي.",
@@ -214,7 +258,7 @@ def build_user_prompt(task: Task, *, employee_id: str, context_block: str, tool_
             "لديك نتائج أدوات منفذة بالفعل. لا تُعد تنفيذ أداة نجحت سابقاً. "
             "إذا كان العمل المطلوب مكتملاً فاستدعِ finish_task الآن، أو أحِل الخطوة المتبقية عبر delegate_task."
         )
-    if len(tool_results) >= 4:
+    if len(tool_results) >= max(2, max_steps - 2):
         parts.append("")
         parts.append("هذه الجولة الأخيرة تقريباً: يجب أن تكون خطوتك التالية finish_task حصراً.")
     parts.append("")

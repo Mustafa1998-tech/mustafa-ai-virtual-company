@@ -1,21 +1,36 @@
 import { api } from "../services/api";
 import type {
   Activity,
+  Artifact,
+  AuditEntry,
+  BackupInfo,
+  CompanySettings,
   Employee,
   EmployeeDetail,
   LiveEvent,
+  Meeting,
   OllamaModel,
   ReportData,
+  SettingsResponse,
+  Skill,
   Snapshot,
   Task,
 } from "../types";
 import { icons } from "../components/icons";
 
-type PageTab = "office" | "employees" | "dashboard" | "reports" | "settings";
+type PageTab = "office" | "employees" | "dashboard" | "reports" | "meetings" | "audit" | "settings";
 
 interface TaskDetail extends Task {
+  pending_action?: { tool?: string; args?: Record<string, unknown> };
   children: Task[];
-  tool_executions: Array<{ id: string; tool: string; status: string; result: string }>;
+  tool_executions: Array<{
+    id: string;
+    tool: string;
+    status: string;
+    requires_approval?: boolean;
+    approved?: boolean;
+    result: string;
+  }>;
   artifacts?: Array<{ name: string; path: string; url: string }>;
 }
 
@@ -26,10 +41,33 @@ interface ShellCallbacks {
   onSelectionCleared?: () => void;
 }
 
+const PREVIEWABLE_FILE =
+  /\.(pdf|png|jpe?g|webp|gif|txt|md|csv|json|html?|py|tsx?|jsx?|css|ya?ml|sql|log|xml|ini|toml|sh|bat|ps1)$/i;
+
+const SILENT_EVENT_TYPES = new Set([
+  "employee.updated",
+  "employee.archived",
+  "employee.restored",
+  "employee.permissions_updated",
+  "employee.skill_attached",
+  "employee.skill_detached",
+  "task.updated",
+  "task.retried",
+  "task.reassigned",
+  "task.deleted",
+  "skill.created",
+  "skill.deleted",
+  "system.backup_created",
+  "system.settings_updated",
+]);
+
 const NAV_ITEMS: Array<{ tab: PageTab; label: string; icon: string }> = [
   { tab: "office", label: "المكتب الافتراضي", icon: icons.navHome },
   { tab: "dashboard", label: "لوحة التحكم", icon: icons.navGrid },
+  { tab: "employees", label: "الموظفون", icon: icons.users },
+  { tab: "meetings", label: "الاجتماعات", icon: icons.message },
   { tab: "reports", label: "التقارير", icon: icons.navChart },
+  { tab: "audit", label: "التدقيق", icon: icons.shield },
   { tab: "settings", label: "إعدادات", icon: icons.navGear },
 ];
 
@@ -53,6 +91,7 @@ const TASK_STATUS: Record<string, { label: string; tone: string }> = {
   completed: { label: "مكتملة", tone: "green" },
   failed: { label: "فاشلة", tone: "red" },
   awaiting_approval: { label: "بانتظار الموافقة", tone: "amber" },
+  cancelled: { label: "ملغاة", tone: "red" },
 };
 
 function esc(value: unknown): string {
@@ -96,6 +135,18 @@ function statusLabel(status: string): string {
 
 function taskPill(status: string): string {
   const meta = TASK_STATUS[status] ?? { label: status, tone: "" };
+  return `<span class="pill ${meta.tone}">${esc(meta.label)}</span>`;
+}
+
+const AUDIT_STATUS: Record<string, { label: string; tone: string }> = {
+  ok: { label: "ناجحة", tone: "green" },
+  error: { label: "خطأ", tone: "red" },
+  blocked: { label: "محجوبة", tone: "red" },
+  pending: { label: "معلّقة", tone: "amber" },
+};
+
+function auditPill(status: string): string {
+  const meta = AUDIT_STATUS[status] ?? { label: status, tone: "" };
   return `<span class="pill ${meta.tone}">${esc(meta.label)}</span>`;
 }
 
@@ -143,6 +194,9 @@ export class UiShell {
   private toastStack: HTMLElement;
   private root: HTMLElement;
   private overlay: HTMLElement;
+  private meetingsCache: Meeting[] = [];
+  private lastToastMessage = "";
+  private lastToastAt = 0;
 
   constructor(root: HTMLElement, overlay: HTMLElement, private readonly callbacks: ShellCallbacks) {
     this.root = root;
@@ -170,6 +224,10 @@ export class UiShell {
           </div>
         </div>
         <nav class="main-nav">${nav}</nav>
+        <button class="approvals-chip" data-action="approvals-open" title="طلبات الموافقة">
+          ${icons.shield}
+          <span data-approval-count>0</span>
+        </button>
         <div class="conn-chip" data-conn><span class="conn-dot"></span><span data-conn-label>جارٍ الاتصال</span></div>
         <div class="profile">
           <div class="profile-copy">
@@ -269,6 +327,8 @@ export class UiShell {
         }
       } else if (action === "mission-open") {
         this.openMission();
+      } else if (action === "approvals-open") {
+        void this.openApprovals();
       } else if (action === "camera") {
         this.callbacks.onCamera((target.dataset.camera as "home" | "in" | "out" | "focus" | "orbit") ?? "home");
       } else if (action === "task-open") {
@@ -321,6 +381,56 @@ export class UiShell {
       } else if (action === "task-reject") {
         const id = target.dataset.id;
         if (id) void this.decideTask(id, false);
+      } else if (action === "task-cancel") {
+        const id = target.dataset.id;
+        if (id) void this.cancelTask(id);
+      } else if (action === "task-retry") {
+        const id = target.dataset.id;
+        if (id) void this.retryTask(id);
+      } else if (action === "task-delete") {
+        const id = target.dataset.id;
+        if (id) void this.deleteTask(id);
+      } else if (action === "task-reassign") {
+        const id = target.dataset.id;
+        const select = this.modal?.querySelector<HTMLSelectElement>(`[data-reassign="${id}"]`);
+        if (id && select?.value) void this.reassignTask(id, select.value);
+      } else if (action === "approvals-open") {
+        void this.openApprovals();
+      } else if (action === "employee-restore") {
+        const id = target.dataset.id;
+        if (id) void this.restoreEmployee(id);
+      } else if (action === "employee-edit") {
+        const id = target.dataset.id;
+        if (id) void this.openEmployeeEdit(id);
+      } else if (action === "permissions-save") {
+        const id = target.dataset.id;
+        if (id) void this.savePermissions(id);
+      } else if (action === "skill-attach") {
+        const id = target.dataset.id;
+        const select = this.modal?.querySelector<HTMLSelectElement>("[data-skill-select]");
+        if (id && select?.value) void this.attachSkill(id, select.value);
+      } else if (action === "skill-detach") {
+        const id = target.dataset.id;
+        const skillId = target.dataset.skill;
+        if (id && skillId) void this.detachSkill(id, skillId);
+      } else if (action === "meeting-add-item") {
+        this.addMeetingActionItem();
+      } else if (action === "meeting-new") {
+        this.openMeetingStart();
+      } else if (action === "meeting-end-open") {
+        const id = target.dataset.id;
+        if (id) this.openMeetingEnd(id);
+      } else if (action === "skill-delete") {
+        const id = target.dataset.id;
+        if (id) void this.deleteSkill(id);
+      } else if (action === "backup-create") {
+        void this.createBackup();
+      } else if (action === "artifact-preview") {
+        const url = target.dataset.url;
+        if (url) this.openArtifactPreview(url, target.dataset.name ?? "مخرجة");
+      } else if (action === "backup-download") {
+        const name = target.dataset.name;
+        if (name) window.location.assign(api.backupUrl(name));
       }
     });
 
@@ -332,6 +442,27 @@ export class UiShell {
       } else if (form.id === "employee-message-form") {
         event.preventDefault();
         void this.sendEmployeeMessage(form);
+      } else if (form.id === "employee-edit-form") {
+        event.preventDefault();
+        void this.submitEmployeeEdit(form);
+      } else if (form.id === "meeting-form") {
+        event.preventDefault();
+        void this.submitMeeting(form);
+      } else if (form.id === "meeting-end-form") {
+        event.preventDefault();
+        void this.submitMeetingEnd(form);
+      } else if (form.id === "audit-filter-form") {
+        event.preventDefault();
+        void this.openAudit(form);
+      } else if (form.id === "report-filter-form") {
+        event.preventDefault();
+        void this.openReports(this.reportFilters(form));
+      } else if (form.id === "settings-form") {
+        event.preventDefault();
+        void this.saveSettings(form);
+      } else if (form.id === "skill-create-form") {
+        event.preventDefault();
+        void this.createSkill(form);
       }
     });
 
@@ -394,6 +525,12 @@ export class UiShell {
     this.renderActivity(snapshot.activities);
     this.renderModels(snapshot.system.models, snapshot.system.ollama.connected);
     this.updateControls(snapshot);
+
+    const pending = snapshot.tasks.filter((task) => task.status === "awaiting_approval").length;
+    const badge = this.root.querySelector<HTMLElement>("[data-approval-count]");
+    if (badge) badge.textContent = String(pending);
+    const chip = this.root.querySelector<HTMLElement>(".approvals-chip");
+    if (chip) chip.classList.toggle("has-pending", pending > 0);
   }
 
   private renderTasks(snapshot: Snapshot): void {
@@ -511,17 +648,264 @@ export class UiShell {
       return;
     }
     if (!this.state) return;
-    if (tab === "employees") this.openEmployees();
+    if (tab === "employees") void this.openEmployees();
     else if (tab === "dashboard") this.openDashboard();
     else if (tab === "reports") void this.openReports();
-    else this.openSettings();
+    else if (tab === "meetings") void this.openMeetings();
+    else if (tab === "audit") void this.openAudit();
+    else void this.openSettings();
   }
 
-  private openEmployees(): void {
-    const employees = this.state?.employees ?? [];
-    const rows = employees.map((employee) => `<div class="mini-task"><span class="mini-title">${esc(employee.name)} · ${esc(employee.title)}</span>${this.employeePill(employee)}<button class="btn btn-ghost" data-action="employee-open" data-id="${esc(employee.id)}">تفاصيل</button></div>`).join("");
-    this.openModal(`<section class="dialog" data-page="employees"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">إدارة الموظفين</h2><div class="dialog-sub">الموظفون الافتراضيون وحالات التجهيز</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="dialog-foot" style="justify-content:flex-start"><button class="btn btn-primary" data-action="hire-open">${icons.plus}<span>إضافة موظف جديد</span></button></div>${rows || `<div class="empty-line">لا يوجد موظفون.</div>`}</div></section>`);
-    this.modal?.addEventListener("click", (event) => { if ((event.target as HTMLElement).closest("[data-action=hire-open]")) void this.openHireEmployee(); });
+  private async openEmployees(): Promise<void> {
+    let employees: Employee[];
+    try {
+      employees = await api.employees(true);
+    } catch {
+      employees = this.state?.employees ?? [];
+    }
+    const renderRow = (employee: Employee) => `
+      <div class="employee-row ${employee.archived ? "archived" : ""}">
+        <div class="employee-row-main">
+          <div class="agent-avatar">${esc(initials(employee.name))}</div>
+          <div class="employee-row-copy">
+            <div class="employee-row-name">${esc(employee.name)}${employee.is_manager ? ` <span class="pill blue">مدير</span>` : ""}</div>
+            <div class="employee-row-meta">${esc(employee.title)} · ${esc(employee.department || "بدون قسم")}</div>
+          </div>
+          ${employee.archived ? `<span class="pill red">مؤرشف</span>` : this.employeePill(employee)}
+        </div>
+        <div class="employee-row-actions">
+          ${
+            employee.archived
+              ? `<button class="btn btn-ghost" data-action="employee-restore" data-id="${esc(employee.id)}">${icons.refresh}<span>استعادة</span></button>`
+              : `<button class="btn btn-ghost" data-action="employee-open" data-id="${esc(employee.id)}">تفاصيل</button>
+                 <button class="btn btn-ghost" data-action="employee-edit" data-id="${esc(employee.id)}">${icons.navGear}<span>تعديل</span></button>`
+          }
+        </div>
+      </div>`;
+    const activeRows = employees.filter((employee) => !employee.archived).map(renderRow).join("");
+    const archivedRows = employees.filter((employee) => employee.archived).map(renderRow).join("");
+    this.openModal(
+      `<section class="dialog wide" data-page="employees">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">إدارة الموظفين</h2>
+            <div class="dialog-sub">${employees.filter((employee) => !employee.archived).length} موظفاً نشطاً · ${employees.filter((employee) => employee.archived).length} مؤرشفاً</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+        </div>
+        <div class="dialog-body">
+          <div class="dialog-foot" style="justify-content:flex-start">
+            <button class="btn btn-primary" data-action="hire-open">${icons.plus}<span>إضافة موظف جديد</span></button>
+          </div>
+          <h3 class="section-title">الفريق النشط</h3>
+          <div class="employee-list">${activeRows || `<div class="empty-line">لا يوجد موظفون نشطون.</div>`}</div>
+          ${
+            archivedRows
+              ? `<h3 class="section-title" style="margin-top:22px">الأرشيف</h3><div class="employee-list">${archivedRows}</div>`
+              : ""
+          }
+        </div>
+      </section>`,
+    );
+  }
+
+  private async restoreEmployee(id: string): Promise<void> {
+    try {
+      await api.restoreEmployee(id);
+      this.toast("تمت استعادة الموظف إلى العمل", "success");
+      await this.callbacks.onChanged();
+      await this.openEmployees();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر استعادة الموظف", "error");
+    }
+  }
+
+  private async openEmployeeEdit(id: string, options: { keepScroll?: boolean } = {}): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide" data-page="employee-edit">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">تعديل الموظف</h2>
+            <div class="dialog-sub">جارٍ تحميل البيانات والصلاحيات والمهارات…</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+        </div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const [detail, tools, skills] = await Promise.all([
+        api.employee(id),
+        api.tools(),
+        api.skills(),
+      ]);
+      if (!this.modal) return;
+      const assigned = new Set(
+        detail.effective_tools.length > 0
+          ? detail.effective_tools
+          : detail.permissions.map((permission) => permission.tool_name),
+      );
+      const permissionRows = tools
+        .map(
+          (tool) => `
+          <label class="permission-row">
+            <input type="checkbox" name="permission" value="${esc(tool.name)}" ${assigned.has(tool.name) ? "checked" : ""} />
+            <span class="permission-copy"><code>${esc(tool.name)}</code><span>${esc(tool.description)}</span></span>
+          </label>`,
+        )
+        .join("");
+      const assignedSkills = detail.skills
+        .map(
+          (skill) => `
+          <span class="skill-chip">
+            <span>${esc(skill.name)}</span>
+            <button class="chip-x" data-action="skill-detach" data-id="${esc(detail.id)}" data-skill="${esc(skill.id)}" title="إزالة المهارة">${icons.close}</button>
+          </span>`,
+        )
+        .join("");
+      const assignedIds = new Set(detail.skills.map((skill) => skill.id));
+      const availableSkills = skills.filter((skill) => !assignedIds.has(skill.id));
+      const skillOptions = availableSkills
+        .map((skill) => `<option value="${esc(skill.id)}">${esc(skill.name)}</option>`)
+        .join("");
+      const officeType = detail.office_type === "private" ? "private" : "shared";
+      this.modal.innerHTML = `
+        <section class="dialog wide" data-page="employee-edit">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <div class="task-detail-head">
+                <h2 class="dialog-title">تعديل ${esc(detail.name)}</h2>
+                ${detail.archived ? `<span class="pill red">مؤرشف</span>` : `<span class="pill green">${esc(statusLabel(detail.status))}</span>`}
+              </div>
+              <div class="dialog-sub">${esc(detail.title_en)} · ${esc(modelLabel(detail.model))}</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <form id="employee-edit-form" data-id="${esc(detail.id)}">
+              <div class="form-grid">
+                <div class="field"><label>الاسم بالعربية</label><input name="name" value="${esc(detail.name)}" required /></div>
+                <div class="field"><label>الاسم بالإنجليزية</label><input name="name_en" value="${esc(detail.name_en)}" /></div>
+                <div class="field"><label>المسمى الوظيفي</label><input name="title" value="${esc(detail.title)}" required /></div>
+                <div class="field"><label>المسمى بالإنجليزية</label><input name="title_en" value="${esc(detail.title_en)}" /></div>
+                <div class="field"><label>القسم</label><input name="department" value="${esc(detail.department ?? "")}" /></div>
+                <div class="field"><label>نوع المكتب</label><select name="office_type"><option value="shared" ${officeType === "shared" ? "selected" : ""}>مكتب مشترك</option><option value="private" ${officeType === "private" ? "selected" : ""}>مكتب منفصل</option></select></div>
+              </div>
+              <div class="field"><label>الوصف</label><textarea name="description" rows="3">${esc(detail.description ?? "")}</textarea></div>
+              <label class="toggle-row"><span>مدير (يستطيع إسناد المهام)</span><input type="checkbox" name="is_manager" ${detail.is_manager ? "checked" : ""} /></label>
+              <div class="dialog-foot" style="justify-content:flex-start;padding:14px 0 0">
+                <button class="btn btn-primary" type="submit">حفظ بيانات الموظف</button>
+              </div>
+            </form>
+            <h3 class="section-title" style="margin-top:24px">الصلاحيات والأدوات</h3>
+            <div class="permission-grid">${permissionRows || `<div class="empty-line">لا توجد أدوات متاحة.</div>`}</div>
+            <div class="dialog-foot" style="justify-content:flex-start;padding:14px 0 0">
+              <button class="btn btn-primary" data-action="permissions-save" data-id="${esc(detail.id)}">${icons.shield}<span>حفظ الصلاحيات</span></button>
+            </div>
+            <h3 class="section-title" style="margin-top:24px">المهارات المرتبطة</h3>
+            <div class="skill-chip-list" data-skills-list>${assignedSkills || `<span class="empty-line">لا توجد مهارات مرتبطة.</span>`}</div>
+            <div class="skill-attach-row">
+              <select data-skill-select>${skillOptions || `<option value="">لا توجد مهارات متاحة</option>`}</select>
+              <button class="btn btn-ghost" data-action="skill-attach" data-id="${esc(detail.id)}">${icons.plus}<span>إضافة مهارة</span></button>
+            </div>
+          </div>
+          <div class="dialog-foot">
+            <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
+          </div>
+        </section>`;
+      if (options.keepScroll) this.modal.scrollTop = 0;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل بيانات الموظف", "error");
+      this.closeModal();
+    }
+  }
+
+  private async submitEmployeeEdit(form: HTMLFormElement): Promise<void> {
+    const id = form.dataset.id;
+    if (!id) return;
+    const data = new FormData(form);
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      await api.updateEmployee(id, {
+        name: String(data.get("name") ?? "").trim(),
+        name_en: String(data.get("name_en") ?? "").trim(),
+        title: String(data.get("title") ?? "").trim(),
+        title_en: String(data.get("title_en") ?? "").trim(),
+        department: String(data.get("department") ?? "").trim(),
+        description: String(data.get("description") ?? ""),
+        office_type: String(data.get("office_type") ?? "shared"),
+        is_manager: data.get("is_manager") === "on",
+      });
+      this.toast("تم تحديث بيانات الموظف", "success");
+      await this.callbacks.onChanged();
+      await this.openEmployeeEdit(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحديث الموظف", "error");
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private async savePermissions(id: string): Promise<void> {
+    const boxes = Array.from(
+      this.modal?.querySelectorAll<HTMLInputElement>('input[name="permission"]:checked') ?? [],
+    );
+    const tools = boxes.map((box) => box.value);
+    try {
+      const result = await api.setPermissions(id, tools);
+      const ignored = result.ignored.length > 0 ? ` · تم تجاهل ${result.ignored.length} أداة غير معروفة` : "";
+      this.toast(`حُفظت ${result.tools.length} صلاحية${ignored}`, "success");
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حفظ الصلاحيات", "error");
+    }
+  }
+
+  private async refreshEmployeeSkills(id: string): Promise<void> {
+    try {
+      const [detail, skills] = await Promise.all([api.employee(id), api.skills()]);
+      const list = this.modal?.querySelector<HTMLElement>("[data-skills-list]");
+      const select = this.modal?.querySelector<HTMLSelectElement>("[data-skill-select]");
+      if (list) {
+        list.innerHTML = detail.skills
+          .map(
+            (skill) => `
+            <span class="skill-chip">
+              <span>${esc(skill.name)}</span>
+              <button class="chip-x" data-action="skill-detach" data-id="${esc(id)}" data-skill="${esc(skill.id)}" title="إزالة المهارة">${icons.close}</button>
+            </span>`,
+          )
+          .join("") || `<span class="empty-line">لا توجد مهارات مرتبطة.</span>`;
+      }
+      if (select) {
+        const assigned = new Set(detail.skills.map((skill) => skill.id));
+        const available = skills.filter((skill) => !assigned.has(skill.id));
+        select.innerHTML = available
+          .map((skill) => `<option value="${esc(skill.id)}">${esc(skill.name)}</option>`)
+          .join("") || `<option value="">لا توجد مهارات متاحة</option>`;
+      }
+    } catch {
+      /* keep the current view */
+    }
+  }
+
+  private async attachSkill(id: string, skillId: string): Promise<void> {
+    try {
+      await api.attachSkill(id, skillId);
+      this.toast("أُضيفت المهارة إلى الموظف", "success");
+      await this.refreshEmployeeSkills(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إضافة المهارة", "error");
+    }
+  }
+
+  private async detachSkill(id: string, skillId: string): Promise<void> {
+    try {
+      await api.detachSkill(id, skillId);
+      this.toast("أُزيلت المهارة عن الموظف", "info");
+      await this.refreshEmployeeSkills(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إزالة المهارة", "error");
+    }
   }
 
   private openHireEmployee(): void {
@@ -608,8 +992,7 @@ export class UiShell {
     );
   }
 
-  private async openReports(): Promise<void> {
-    const artifacts = "";
+  private async openReports(filters: { start?: string; end?: string; employee_id?: string } = {}): Promise<void> {
     this.openModal(
       `<section class="dialog wide">
         <div class="dialog-head">
@@ -622,9 +1005,16 @@ export class UiShell {
         <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
       </section>`,
     );
+    const employees = this.state?.employees ?? [];
     try {
-      const report = await api.reports();
+      const report = await api.reports(filters);
       if (!this.modal) return;
+      const employeeOptions = employees
+        .map(
+          (employee) =>
+            `<option value="${esc(employee.id)}" ${filters.employee_id === employee.id ? "selected" : ""}>${esc(employee.name)}</option>`,
+        )
+        .join("");
       const rows = report.by_agent
         .map(
           (agent) => `
@@ -637,7 +1027,7 @@ export class UiShell {
         )
         .join("");
       const recent = report.recent
-        .slice(0, 12)
+        .slice(0, 20)
         .map(
           (task) => `
           <tr data-action="task-open" data-id="${esc(task.id)}" style="cursor:pointer">
@@ -648,22 +1038,33 @@ export class UiShell {
           </tr>`,
         )
         .join("");
+      const artifacts = report.artifacts
+        .map((artifact) => this.artifactRow(artifact))
+        .join("");
+      const csv = api.reportsCsvUrl(filters);
       if (!this.modal) return;
       this.modal.innerHTML = `
         <section class="dialog wide">
           <div class="dialog-head">
             <div class="dialog-head-copy">
               <h2 class="dialog-title">التقارير</h2>
-              <div class="dialog-sub">آخر تحديث ${formatDateTime(report.generated_at)}</div>
+              <div class="dialog-sub">آخر تحديث ${formatDateTime(report.generated_at)} · ${report.recent.length} مهمة ضمن النطاق</div>
             </div>
             <button class="icon-btn" data-action="close-modal">${icons.close}</button>
           </div>
           <div class="dialog-body">
+            <form id="report-filter-form" class="filter-bar">
+              <label class="filter-field"><span>من تاريخ</span><input type="date" name="start" value="${esc(filters.start ?? "")}" /></label>
+              <label class="filter-field"><span>إلى تاريخ</span><input type="date" name="end" value="${esc(filters.end ?? "")}" /></label>
+              <label class="filter-field"><span>الموظف</span><select name="employee_id"><option value="">كل الفريق</option>${employeeOptions}</select></label>
+              <button class="btn btn-primary" type="submit">${icons.navChart}<span>تطبيق</span></button>
+              <a class="btn btn-ghost" href="${esc(csv)}" download>${icons.clipboard}<span>CSV</span></a>
+            </form>
             <div class="page-grid">
               <div class="metric-card"><div class="metric-label">المكتملة</div><div class="metric-value green">${report.totals.completed}</div></div>
               <div class="metric-card"><div class="metric-label">الفاشلة</div><div class="metric-value red">${report.totals.failed}</div></div>
               <div class="metric-card"><div class="metric-label">الموظفون</div><div class="metric-value">${report.by_agent.length}</div></div>
-              <div class="metric-card"><div class="metric-label">نسبة النجاح</div><div class="metric-value">${this.successRate(report)}%</div></div>
+              <div class="metric-card"><div class="metric-label">نسبة النجاح</div><div class="metric-value">${report.totals.completed + report.totals.failed > 0 ? `${this.successRate(report)}%` : "—"}</div></div>
             </div>
             <h3 class="section-title">الأداء حسب الموظف</h3>
             <table class="table">
@@ -675,8 +1076,8 @@ export class UiShell {
               <thead><tr><th>المهمة</th><th>الموظف</th><th>الحالة</th><th>التاريخ</th></tr></thead>
               <tbody>${recent || `<tr><td colspan="4" class="empty-line">لا توجد مهام منتهية بعد.</td></tr>`}</tbody>
             </table>
+            <div class="detail-block"><h4>الملفات والمخرجات</h4>${artifacts ? `<div class="artifact-list">${artifacts}</div>` : `<p>لا توجد ملفات مرتبطة بالمهام المنتهية.</p>`}</div>
           </div>
-          <div class="detail-block"><h4>الملفات والمخرجات</h4>${artifacts ? `<div class="artifact-list">${artifacts}</div>` : `<p>لا توجد ملفات مرتبطة بهذه المهمة.</p>`}</div>
           <div class="dialog-foot">
             <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
           </div>
@@ -687,15 +1088,107 @@ export class UiShell {
     }
   }
 
+  private reportFilters(form: HTMLFormElement): { start?: string; end?: string; employee_id?: string } {
+    const data = new FormData(form);
+    const filters: { start?: string; end?: string; employee_id?: string } = {};
+    const start = String(data.get("start") ?? "").trim();
+    const end = String(data.get("end") ?? "").trim();
+    const employeeId = String(data.get("employee_id") ?? "").trim();
+    if (start) filters.start = start;
+    if (end) filters.end = end;
+    if (employeeId) filters.employee_id = employeeId;
+    return filters;
+  }
+
+  private artifactRow(artifact: Artifact): string {
+    const previewable = PREVIEWABLE_FILE.test(artifact.name);
+    return `<div class="artifact-row">
+      <span class="artifact-name">${esc(artifact.name)}</span>
+      <span class="artifact-meta">${esc(this.formatBytes(artifact.size))}${artifact.task_title ? ` · ${esc(artifact.task_title)}` : ""}</span>
+      ${previewable ? `<button class="btn btn-ghost" data-action="artifact-preview" data-url="${esc(artifact.url)}" data-name="${esc(artifact.name)}">معاينة</button>` : ""}
+      <a class="btn btn-ghost" href="${esc(artifact.url)}" download>تنزيل</a>
+    </div>`;
+  }
+
+  private formatBytes(size: number): string {
+    if (!Number.isFinite(size) || size <= 0) return "0 B";
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  private async openArtifactPreview(url: string, name: string): Promise<void> {
+    const lower = name.toLowerCase();
+    if (/\.(png|jpe?g|webp|gif)$/.test(lower)) {
+      this.openModal(
+        `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${esc(name)}</h2><div class="dialog-sub">معاينة المخرجة</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><img class="artifact-image" src="${esc(url)}" alt="${esc(name)}" /></div></section>`,
+      );
+      return;
+    }
+    if (lower.endsWith(".pdf")) {
+      this.openModal(
+        `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${esc(name)}</h2><div class="dialog-sub">معاينة المخرجة</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><iframe class="artifact-frame" src="${esc(url)}" title="${esc(name)}"></iframe></div></section>`,
+      );
+      return;
+    }
+    this.openModal(
+      `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${esc(name)}</h2><div class="dialog-sub">جارٍ تحميل المحتوى…</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div></section>`,
+    );
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`تعذر تحميل الملف (${response.status})`);
+      const text = await response.text();
+      if (!this.modal) return;
+      this.modal.innerHTML = `
+        <section class="dialog wide">
+          <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">${esc(name)}</h2><div class="dialog-sub">معاينة المخرجة</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+          <div class="dialog-body"><pre class="artifact-text">${esc(text.slice(0, 200000))}</pre></div>
+          <div class="dialog-foot"><a class="btn btn-ghost" href="${esc(url)}" download>تنزيل الملف</a><button class="btn btn-ghost" data-action="close-modal">إغلاق</button></div>
+        </section>`;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر معاينة الملف", "error");
+      this.closeModal();
+    }
+  }
+
   private successRate(report: ReportData): string {
     const total = report.totals.completed + report.totals.failed;
     if (total === 0) return "—";
     return String(Math.round((report.totals.completed / total) * 100));
   }
 
-  private openSettings(): void {
+  private async openSettings(): Promise<void> {
     const state = this.state;
     if (!state) return;
+    this.openModal(
+      `<section class="dialog wide">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">إعدادات النظام</h2><div class="dialog-sub">جارٍ تحميل الإعدادات والنسخ الاحتياطية…</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    let settings: SettingsResponse | null = null;
+    let backups: BackupInfo[] = [];
+    let skills: Skill[] = [];
+    try {
+      const [settingsResult, backupResult, skillResult] = await Promise.all([
+        api.settings(),
+        api.backups(),
+        api.skills(),
+      ]);
+      settings = settingsResult;
+      backups = backupResult;
+      skills = skillResult;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل الإعدادات", "error");
+    }
+    if (!this.modal) return;
+    const values = settings?.values ?? state.settings ?? null;
+    const limits = settings?.limits ?? {};
+    const numberField = (key: keyof CompanySettings, label: string, step = "1") => {
+      if (!values) return "";
+      const limit = limits[key] ?? {};
+      return `<label class="field"><span>${esc(label)}</span><input type="number" name="${key}" value="${esc(values[key])}" step="${step}" ${limit.min !== undefined ? `min="${limit.min}"` : ""} ${limit.max !== undefined ? `max="${limit.max}"` : ""} /></label>`;
+    };
     const models = state.system.models
       .map(
         (model) => `
@@ -716,9 +1209,44 @@ export class UiShell {
         </tr>`,
       )
       .join("");
+    const settingsForm = values
+      ? `<form id="settings-form" class="settings-grid">
+          ${numberField("max_steps", "الحد الأقصى لخطوات الوكيل")}
+          ${numberField("temperature", "درجة الإبداع (temperature)", "0.05")}
+          ${numberField("num_ctx", "نافذة السياق (num_ctx)", "1024")}
+          ${numberField("max_concurrency", "أقصى عدد وكلاء متزامنين")}
+          ${numberField("reports_limit", "حد صفوف التقارير")}
+          <label class="toggle-row settings-toggle"><span>استعادة المهام تلقائياً عند بدء التشغيل</span><input type="checkbox" name="auto_recover" ${values.auto_recover ? "checked" : ""} /></label>
+          <div class="dialog-foot" style="justify-content:flex-start;padding:6px 0 0">
+            <button class="btn btn-primary" type="submit">${icons.checkCircle}<span>حفظ الإعدادات</span></button>
+          </div>
+        </form>`
+      : `<div class="empty-line">تعذر تحميل الإعدادات من الخادم.</div>`;
+    const skillRows = skills
+      .map(
+        (skill) => `
+        <div class="skill-row">
+          <div class="skill-row-copy">
+            <div class="skill-row-name">${esc(skill.name)} <span class="pill blue">${esc(skill.version)}</span></div>
+            <div class="skill-row-desc">${esc(skill.description || skill.category)}</div>
+          </div>
+          <button class="btn btn-ghost" data-action="skill-delete" data-id="${esc(skill.id)}">${icons.close}<span>حذف</span></button>
+        </div>`,
+      )
+      .join("");
+    const backupRows = backups
+      .map(
+        (backup) => `
+        <div class="backup-row">
+          <span class="backup-name">${esc(backup.name)}</span>
+          <span class="backup-meta">${esc(this.formatBytes(backup.size))} · ${formatDateTime(backup.created_at)}</span>
+          <button class="btn btn-ghost" data-action="backup-download" data-name="${esc(backup.name)}">تنزيل</button>
+        </div>`,
+      )
+      .join("");
     const ollama = state.system.ollama;
-    this.openModal(
-      `<section class="dialog wide">
+    this.modal.innerHTML = `
+      <section class="dialog wide">
         <div class="dialog-head">
           <div class="dialog-head-copy">
             <h2 class="dialog-title">إعدادات النظام</h2>
@@ -733,7 +1261,28 @@ export class UiShell {
             <div class="metric-card"><div class="metric-label">عدد النماذج</div><div class="metric-value">${ollama.model_count}</div></div>
             <div class="metric-card"><div class="metric-label">حالة التشغيل</div><div class="metric-value" style="font-size:20px">${state.system.stopped ? "متوقف" : state.system.paused ? "موقوف مؤقتاً" : "نشط"}</div></div>
           </div>
-          <h3 class="section-title">النماذج المحلية</h3>
+          <h3 class="section-title">إعدادات الوكلاء</h3>
+          ${settingsForm}
+          <h3 class="section-title" style="margin-top:22px">المهارات</h3>
+          <div class="skill-list">${skillRows || `<div class="empty-line">لا توجد مهارات مسجلة.</div>`}</div>
+          <form id="skill-create-form" class="skill-create-form">
+            <div class="form-grid">
+              <label class="field"><span>اسم المهارة</span><input name="name" required placeholder="data-analysis" /></label>
+              <label class="field"><span>الوصف</span><input name="description" placeholder="تحليل البيانات وإعداد التقارير" /></label>
+              <label class="field"><span>الإصدار</span><input name="version" value="1.0.0" /></label>
+              <label class="field"><span>التصنيف</span><input name="category" value="general" /></label>
+            </div>
+            <label class="field"><span>محتوى المهارة (Markdown)</span><textarea name="content" rows="5" required placeholder="# المسؤوليات\n- ..."></textarea></label>
+            <div class="dialog-foot" style="justify-content:flex-start;padding:6px 0 0">
+              <button class="btn btn-primary" type="submit">${icons.plus}<span>إضافة مهارة</span></button>
+            </div>
+          </form>
+          <h3 class="section-title" style="margin-top:22px">النسخ الاحتياطية</h3>
+          <div class="dialog-foot" style="justify-content:flex-start;padding:0 0 12px">
+            <button class="btn btn-primary" data-action="backup-create">${icons.refresh}<span>إنشاء نسخة الآن</span></button>
+          </div>
+          <div class="backup-list">${backupRows || `<div class="empty-line">لا توجد نسخ احتياطية بعد.</div>`}</div>
+          <h3 class="section-title" style="margin-top:22px">النماذج المحلية</h3>
           <table class="table">
             <thead><tr><th>النموذج</th><th>الحجم</th><th>العائلة</th></tr></thead>
             <tbody>${models || `<tr><td colspan="3" class="empty-line">لا توجد نماذج.</td></tr>`}</tbody>
@@ -750,8 +1299,465 @@ export class UiShell {
         <div class="dialog-foot">
           <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
         </div>
+      </section>`;
+  }
+
+  private async saveSettings(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const values: Partial<CompanySettings> = {
+      max_steps: Number(data.get("max_steps")),
+      temperature: Number(data.get("temperature")),
+      num_ctx: Number(data.get("num_ctx")),
+      max_concurrency: Number(data.get("max_concurrency")),
+      reports_limit: Number(data.get("reports_limit")),
+      auto_recover: data.get("auto_recover") === "on",
+    };
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      const result = await api.updateSettings(values);
+      this.toast("حُفظت إعدادات الشركة", "success");
+      await this.callbacks.onChanged();
+      await this.openSettings();
+      const state = this.state;
+      if (state) state.settings = result.values;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حفظ الإعدادات", "error");
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private async createSkill(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const payload = {
+      name: String(data.get("name") ?? "").trim(),
+      description: String(data.get("description") ?? "").trim(),
+      version: String(data.get("version") ?? "1.0.0").trim() || "1.0.0",
+      category: String(data.get("category") ?? "general").trim() || "general",
+      content: String(data.get("content") ?? "").trim(),
+    };
+    if (!payload.name || !payload.content) {
+      this.toast("اسم المهارة ومحتواها مطلوبان", "warn");
+      return;
+    }
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      await api.createSkill(payload);
+      this.toast(`أُضيفت مهارة: ${payload.name}`, "success");
+      await this.openSettings();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إضافة المهارة", "error");
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private async deleteSkill(id: string): Promise<void> {
+    const confirmed = await this.confirmAction(
+      "حذف المهارة",
+      "سيتم حذف المهارة وإزالتها من كل الموظفين المرتبطين بها. هل تريد المتابعة؟",
+      "حذف المهارة",
+      "danger",
+    );
+    if (!confirmed) return;
+    try {
+      await api.deleteSkill(id);
+      this.toast("حُذفت المهارة", "success");
+      await this.openSettings();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حذف المهارة", "error");
+    }
+  }
+
+  private async createBackup(): Promise<void> {
+    try {
+      const backup = await api.createBackup();
+      this.toast(`أُنشئت نسخة احتياطية: ${backup.name}`, "success");
+      await this.openSettings();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إنشاء النسخة الاحتياطية", "error");
+    }
+  }
+
+  private async openApprovals(): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide" data-page="approvals">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">طلبات الموافقة</h2><div class="dialog-sub">جارٍ التحميل…</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
       </section>`,
     );
+    try {
+      const approvals = await api.approvals();
+      if (!this.modal) return;
+      const rows = approvals
+        .map((approval) => {
+          const action = approval.pending_action ?? {};
+          const args = action.args ? JSON.stringify(action.args) : "";
+          return `<div class="approval-row">
+            <div class="approval-copy">
+              <div class="approval-title">${esc(approval.title)}</div>
+              <div class="approval-meta">${esc(approval.employee ?? this.employeeName(approval.assigned_to))} · <code>${esc(action.tool ?? "—")}</code></div>
+              ${args ? `<pre class="approval-args">${esc(args.slice(0, 600))}</pre>` : ""}
+            </div>
+            <div class="approval-actions">
+              <button class="btn btn-ghost" data-action="task-open" data-id="${esc(approval.id)}">التفاصيل</button>
+              <button class="btn btn-primary" data-action="task-approve" data-id="${esc(approval.id)}">${icons.checkCircle}<span>موافقة</span></button>
+              <button class="btn btn-danger" data-action="task-reject" data-id="${esc(approval.id)}">${icons.xCircle}<span>رفض</span></button>
+            </div>
+          </div>`;
+        })
+        .join("");
+      this.modal.innerHTML = `
+        <section class="dialog wide" data-page="approvals">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">طلبات الموافقة</h2>
+              <div class="dialog-sub">${approvals.length} عملية حساسة بانتظار قرار المدير التنفيذي</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            ${rows || `<div class="empty-line">لا توجد طلبات موافقة حالياً.</div>`}
+          </div>
+        </section>`;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل طلبات الموافقة", "error");
+      this.closeModal();
+    }
+  }
+
+  private async openMeetings(): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide" data-page="meetings">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">الاجتماعات</h2><div class="dialog-sub">جارٍ التحميل…</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const meetings = await api.meetings();
+      this.meetingsCache = meetings;
+      if (!this.modal) return;
+      const active = meetings.filter((meeting) => meeting.active);
+      const history = meetings.filter((meeting) => !meeting.active);
+      const participantNames = (meeting: Meeting) =>
+        meeting.participants.map((id) => this.employeeName(id)).join("، ") || "بدون مشاركين";
+      const activeRows = active
+        .map(
+          (meeting) => `
+          <div class="meeting-card active">
+            <div class="meeting-card-head">
+              <div>
+                <div class="meeting-title">${esc(meeting.title)}</div>
+                <div class="meeting-meta">بدأ ${formatDateTime(meeting.started_at)} · ${esc(participantNames(meeting))}</div>
+              </div>
+              <span class="pill green">جارٍ</span>
+            </div>
+            ${meeting.agenda ? `<div class="meeting-agenda">${esc(meeting.agenda)}</div>` : ""}
+            <div class="meeting-actions">
+              <button class="btn btn-ghost" data-action="meeting-end-open" data-id="${esc(meeting.id)}">${icons.checkCircle}<span>إنهاء وتسجيل المحضر</span></button>
+            </div>
+          </div>`,
+        )
+        .join("");
+      const historyRows = history
+        .map(
+          (meeting) => `
+          <div class="meeting-card">
+            <div class="meeting-card-head">
+              <div>
+                <div class="meeting-title">${esc(meeting.title)}</div>
+                <div class="meeting-meta">${formatDateTime(meeting.started_at)} → ${formatDateTime(meeting.ended_at)} · ${esc(participantNames(meeting))}</div>
+              </div>
+              <span class="pill">منتهٍ</span>
+            </div>
+            ${meeting.minutes ? `<div class="meeting-minutes">${esc(meeting.minutes.slice(0, 600))}</div>` : ""}
+          </div>`,
+        )
+        .join("");
+      this.modal.innerHTML = `
+        <section class="dialog wide" data-page="meetings">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">الاجتماعات</h2>
+              <div class="dialog-sub">${active.length} اجتماع جارٍ · ${history.length} اجتماع منتهٍ</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <div class="dialog-foot" style="justify-content:flex-start;padding:0 0 14px">
+              <button class="btn btn-primary" data-action="meeting-new">${icons.plus}<span>بدء اجتماع جديد</span></button>
+            </div>
+            <h3 class="section-title">الاجتماعات الجارية</h3>
+            <div class="meeting-list">${activeRows || `<div class="empty-line">لا يوجد اجتماع جارٍ.</div>`}</div>
+            <h3 class="section-title" style="margin-top:22px">السجل</h3>
+            <div class="meeting-list">${historyRows || `<div class="empty-line">لا توجد اجتماعات منتهية.</div>`}</div>
+          </div>
+        </section>`;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل الاجتماعات", "error");
+      this.closeModal();
+    }
+  }
+
+  private openMeetingStart(): void {
+    const employees = (this.state?.employees ?? []).filter((employee) => !employee.archived);
+    const participants = employees
+      .map(
+        (employee) => `
+        <label class="participant-row">
+          <input type="checkbox" name="participants" value="${esc(employee.id)}" ${employee.online ? "checked" : ""} />
+          <span>${esc(employee.name)} · ${esc(employee.title)}</span>
+        </label>`,
+      )
+      .join("");
+    this.openModal(
+      `<section class="dialog" data-page="meeting-start">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">بدء اجتماع</h2><div class="dialog-sub">سيُسجَّل الاجتماع وينتقل المشاركون إلى قاعة الاجتماعات في المكتب ثلاثي الأبعاد</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <form id="meeting-form">
+          <div class="dialog-body">
+            <label class="field"><span>عنوان الاجتماع</span><input name="title" required placeholder="مراجعة خطة الأسبوع" /></label>
+            <label class="field"><span>جدول الأعمال</span><textarea name="agenda" rows="4" placeholder="ما الذي سيُناقش؟"></textarea></label>
+            <h3 class="section-title">المشاركون</h3>
+            <div class="participant-list">${participants || `<div class="empty-line">لا يوجد موظفون متاحون.</div>`}</div>
+          </div>
+          <div class="dialog-foot">
+            <button class="btn btn-primary" type="submit">${icons.play}<span>بدء الاجتماع</span></button>
+            <button class="btn btn-ghost" type="button" data-action="close-modal">إلغاء</button>
+          </div>
+        </form>
+      </section>`,
+    );
+  }
+
+  private async submitMeeting(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const title = String(data.get("title") ?? "").trim();
+    const agenda = String(data.get("agenda") ?? "").trim();
+    const participants = data.getAll("participants").map(String);
+    if (!title) {
+      this.toast("عنوان الاجتماع مطلوب", "warn");
+      return;
+    }
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      await api.startMeeting({ title, agenda, participants });
+      await this.callbacks.onChanged();
+      await this.openMeetings();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر بدء الاجتماع", "error");
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private openMeetingEnd(id: string): void {
+    const meeting = this.meetingsCache.find((item) => item.id === id);
+    if (!meeting) {
+      this.toast("الاجتماع غير موجود", "warn");
+      return;
+    }
+    const employees = (this.state?.employees ?? []).filter((employee) => !employee.archived);
+    this.openModal(
+      `<section class="dialog wide" data-page="meeting-end">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">إنهاء الاجتماع: ${esc(meeting.title)}</h2><div class="dialog-sub">سيُسجَّل المحضر وتُنشأ مهام حقيقية للبنود المحددة</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <form id="meeting-end-form" data-id="${esc(meeting.id)}">
+          <div class="dialog-body">
+            <label class="field"><span>محضر الاجتماع</span><textarea name="minutes" rows="5" placeholder="القرارات والملاحظات…"></textarea></label>
+            <h3 class="section-title">البنود التنفيذية</h3>
+            <div class="action-items" data-action-items>${this.meetingActionItemRow(employees)}</div>
+            <button class="btn btn-ghost" type="button" data-action="meeting-add-item">${icons.plus}<span>إضافة بند</span></button>
+          </div>
+          <div class="dialog-foot">
+            <button class="btn btn-primary" type="submit">${icons.checkCircle}<span>إنهاء الاجتماع وتسجيل المهام</span></button>
+            <button class="btn btn-ghost" type="button" data-action="close-modal">إلغاء</button>
+          </div>
+        </form>
+      </section>`,
+    );
+  }
+
+  private meetingActionItemRow(employees: Employee[]): string {
+    const options = employees
+      .map((employee) => `<option value="${esc(employee.id)}">${esc(employee.name)}</option>`)
+      .join("");
+    return `<div class="action-item-row" data-action-item>
+      <input name="title" placeholder="عنوان البند التنفيذي" />
+      <select name="assignee">${options || `<option value="">لا يوجد موظفون</option>`}</select>
+      <input name="description" placeholder="تفاصيل إضافية (اختياري)" />
+    </div>`;
+  }
+
+  private addMeetingActionItem(): void {
+    const container = this.modal?.querySelector<HTMLElement>("[data-action-items]");
+    if (!container) return;
+    const employees = (this.state?.employees ?? []).filter((employee) => !employee.archived);
+    container.insertAdjacentHTML("beforeend", this.meetingActionItemRow(employees));
+  }
+
+  private async submitMeetingEnd(form: HTMLFormElement): Promise<void> {
+    const id = form.dataset.id;
+    if (!id) return;
+    const data = new FormData(form);
+    const minutes = String(data.get("minutes") ?? "");
+    const rows = Array.from(form.querySelectorAll<HTMLElement>("[data-action-item]"));
+    const actionItems = rows
+      .map((row) => {
+        const title = row.querySelector<HTMLInputElement>('[name="title"]')?.value.trim() ?? "";
+        const assignee = row.querySelector<HTMLSelectElement>('[name="assignee"]')?.value ?? "";
+        const description = row.querySelector<HTMLInputElement>('[name="description"]')?.value.trim() ?? "";
+        return { title, assignee, description };
+      })
+      .filter((item) => item.title && item.assignee);
+    const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (submit) submit.disabled = true;
+    try {
+      await api.endMeeting(id, { minutes, action_items: actionItems });
+      await this.callbacks.onChanged();
+      await this.openMeetings();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إنهاء الاجتماع", "error");
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  private async openAudit(filterForm?: HTMLFormElement): Promise<void> {
+    const params: Record<string, string> = {};
+    if (filterForm) {
+      const data = new FormData(filterForm);
+      for (const key of ["agent_id", "tool", "status_filter", "start", "end"]) {
+        const value = String(data.get(key) ?? "").trim();
+        if (value) params[key] = value;
+      }
+    }
+    this.openModal(
+      `<section class="dialog wide" data-page="audit">
+        <div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">سجل التدقيق</h2><div class="dialog-sub">جارٍ التحميل…</div></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const [audit, tools] = await Promise.all([api.audit({ ...params, limit: 200 }), api.tools()]);
+      if (!this.modal) return;
+      const employees = this.state?.employees ?? [];
+      const agentOptions = employees
+        .map(
+          (employee) =>
+            `<option value="${esc(employee.id)}" ${params.agent_id === employee.id ? "selected" : ""}>${esc(employee.name)}</option>`,
+        )
+        .join("");
+      const toolOptions = tools
+        .map(
+          (tool) =>
+            `<option value="${esc(tool.name)}" ${params.tool === tool.name ? "selected" : ""}>${esc(tool.name)}</option>`,
+        )
+        .join("");
+      const statusOptions = Object.entries(AUDIT_STATUS)
+        .map(
+          ([status, meta]) =>
+            `<option value="${status}" ${params.status_filter === status ? "selected" : ""}>${esc(meta.label)}</option>`,
+        )
+        .join("");
+      const rows = audit.items
+        .map(
+          (entry: AuditEntry) => `
+          <tr>
+            <td>${formatDateTime(entry.created_at)}</td>
+            <td>${esc(entry.agent_name)}</td>
+            <td><code>${esc(entry.tool)}</code></td>
+            <td>${auditPill(entry.status)}</td>
+            <td>${entry.requires_approval ? `<span class="pill ${entry.approved ? "green" : "amber"}">${entry.approved ? "موافق" : "بانتظار"}</span>` : "—"}</td>
+            <td class="audit-result">${esc(entry.result.slice(0, 120))}</td>
+          </tr>`,
+        )
+        .join("");
+      const csv = api.auditCsvUrl(params);
+      this.modal.innerHTML = `
+        <section class="dialog wide" data-page="audit">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">سجل التدقيق</h2>
+              <div class="dialog-sub">${audit.total} عملية مسجلة · تُعرض ${audit.items.length}</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <form id="audit-filter-form" class="filter-bar">
+              <label class="filter-field"><span>الموظف</span><select name="agent_id"><option value="">الكل</option>${agentOptions}</select></label>
+              <label class="filter-field"><span>الأداة</span><select name="tool"><option value="">الكل</option>${toolOptions}</select></label>
+              <label class="filter-field"><span>الحالة</span><select name="status_filter"><option value="">الكل</option>${statusOptions}</select></label>
+              <label class="filter-field"><span>من</span><input type="date" name="start" value="${esc(params.start ?? "")}" /></label>
+              <label class="filter-field"><span>إلى</span><input type="date" name="end" value="${esc(params.end ?? "")}" /></label>
+              <button class="btn btn-primary" type="submit">${icons.shield}<span>تصفية</span></button>
+              <a class="btn btn-ghost" href="${esc(csv)}" download>${icons.clipboard}<span>CSV</span></a>
+            </form>
+            <table class="table audit-table">
+              <thead><tr><th>الوقت</th><th>الموظف</th><th>الأداة</th><th>الحالة</th><th>الموافقة</th><th>النتيجة</th></tr></thead>
+              <tbody>${rows || `<tr><td colspan="6" class="empty-line">لا توجد عمليات مطابقة.</td></tr>`}</tbody>
+            </table>
+          </div>
+        </section>`;
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل سجل التدقيق", "error");
+      this.closeModal();
+    }
+  }
+
+  private async cancelTask(id: string): Promise<void> {
+    const confirmed = await this.confirmAction(
+      "إلغاء المهمة",
+      "سيتم إيقاف المهمة نهائياً. هل تريد المتابعة؟",
+      "إلغاء المهمة",
+      "danger",
+    );
+    if (!confirmed) return;
+    try {
+      await api.cancelTask(id);
+      this.toast("أُلغيت المهمة", "success");
+      await this.callbacks.onChanged();
+      await this.openTask(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إلغاء المهمة", "error");
+    }
+  }
+
+  private async retryTask(id: string): Promise<void> {
+    try {
+      await api.retryTask(id);
+      this.toast("أُعيدت المهمة إلى قائمة الانتظار", "success");
+      await this.callbacks.onChanged();
+      await this.openTask(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إعادة المحاولة", "error");
+    }
+  }
+
+  private async reassignTask(id: string, assignee: string): Promise<void> {
+    try {
+      await api.reassignTask(id, assignee);
+      this.toast("أُعيد إسناد المهمة", "success");
+      await this.callbacks.onChanged();
+      await this.openTask(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إعادة الإسناد", "error");
+    }
+  }
+
+  private async deleteTask(id: string): Promise<void> {
+    const confirmed = await this.confirmAction(
+      "حذف المهمة",
+      "سيتم حذف المهمة وسجل أدواتها نهائياً. هل تريد المتابعة؟",
+      "حذف المهمة",
+      "danger",
+    );
+    if (!confirmed) return;
+    try {
+      await api.deleteTask(id);
+      this.toast("حُذفت المهمة", "success");
+      this.closeModal();
+      await this.callbacks.onChanged();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حذف المهمة", "error");
+    }
   }
 
   openMission(): void {
@@ -1052,9 +2058,27 @@ export class UiShell {
         )
         .join("");
       const artifacts = (task.artifacts ?? [])
-        .map((artifact) => `<div class="artifact-row"><span class="artifact-name">${esc(artifact.name)}</span><a class="btn btn-ghost" href="${esc(artifact.url)}" download>تنزيل</a>${artifact.name.toLowerCase().endsWith(".pdf") ? `<button class="btn btn-ghost" data-action="artifact-preview" data-url="${esc(artifact.url)}" data-name="${esc(artifact.name)}">معاينة</button>` : ""}</div>`)
+        .map((artifact) => {
+          const previewable = PREVIEWABLE_FILE.test(artifact.name);
+          return `<div class="artifact-row">
+            <span class="artifact-name">${esc(artifact.name)}</span>
+            ${previewable ? `<button class="btn btn-ghost" data-action="artifact-preview" data-url="${esc(artifact.url)}" data-name="${esc(artifact.name)}">معاينة</button>` : ""}
+            <a class="btn btn-ghost" href="${esc(artifact.url)}" download>تنزيل</a>
+          </div>`;
+        })
         .join("");
       const canDecide = task.status === "awaiting_approval";
+      const reassignable = !["completed", "cancelled"].includes(task.status);
+      const reassignOptions = (this.state?.employees ?? [])
+        .filter((employee) => !employee.archived)
+        .map(
+          (employee) =>
+            `<option value="${esc(employee.id)}" ${employee.id === task.assigned_to ? "selected" : ""}>${esc(employee.name)} · ${esc(employee.title)}</option>`,
+        )
+        .join("");
+      const reassignRow = reassignable
+        ? `<label class="reassign-row"><span>إعادة الإسناد</span><select data-reassign="${esc(task.id)}">${reassignOptions}</select><button class="btn btn-ghost" data-action="task-reassign" data-id="${esc(task.id)}">تنفيذ</button></label>`
+        : "";
       this.modal.innerHTML = `
         <section class="dialog">
           <div class="dialog-head">
@@ -1074,6 +2098,8 @@ export class UiShell {
             ${task.error ? `<div class="detail-block"><h4>الخطأ</h4><p style="color:#ff9a9d">${esc(task.error)}</p></div>` : ""}
             ${children ? `<div class="detail-block"><h4>المهام الفرعية</h4>${children}</div>` : ""}
             ${tools ? `<div class="detail-block"><h4>الأدوات المنفذة</h4>${tools}</div>` : ""}
+            ${artifacts ? `<div class="detail-block"><h4>الملفات والمخرجات</h4><div class="artifact-list">${artifacts}</div></div>` : ""}
+            ${reassignRow}
             ${canDecide ? `<div class="field"><label for="decision-note">ملاحظة الموافقة أو الرفض</label><input id="decision-note" placeholder="اختياري" /></div>` : ""}
           </div>
           <div class="dialog-foot">
@@ -1081,6 +2107,21 @@ export class UiShell {
               canDecide
                 ? `<button class="btn btn-primary" data-action="task-approve" data-id="${esc(task.id)}">${icons.checkCircle}<span>موافقة</span></button>
                    <button class="btn btn-danger" data-action="task-reject" data-id="${esc(task.id)}">${icons.xCircle}<span>رفض</span></button>`
+                : ""
+            }
+            ${
+              ["queued", "running", "awaiting_approval"].includes(task.status)
+                ? `<button class="btn btn-danger" data-action="task-cancel" data-id="${esc(task.id)}">${icons.stop}<span>إيقاف المهمة</span></button>`
+                : ""
+            }
+            ${
+              task.status === "failed" || task.status === "cancelled"
+                ? `<button class="btn btn-primary" data-action="task-retry" data-id="${esc(task.id)}">${icons.refresh}<span>إعادة المحاولة</span></button>`
+                : ""
+            }
+            ${
+              task.status !== "running"
+                ? `<button class="btn btn-ghost" data-action="task-delete" data-id="${esc(task.id)}">${icons.close}<span>حذف</span></button>`
                 : ""
             }
             <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
@@ -1154,6 +2195,10 @@ export class UiShell {
   }
 
   toast(message: string, tone: "success" | "error" | "warn" | "info" = "info", ttl = 4200): void {
+    const now = Date.now();
+    if (message === this.lastToastMessage && now - this.lastToastAt < 2500) return;
+    this.lastToastMessage = message;
+    this.lastToastAt = now;
     const toast = document.createElement("div");
     toast.className = `toast ${tone}`;
     const icon = tone === "success" ? icons.checkCircle : tone === "error" ? icons.xCircle : tone === "warn" ? icons.hourglass : icons.shield;
@@ -1169,6 +2214,7 @@ export class UiShell {
   }
 
   notifyEvent(event: LiveEvent): void {
+    if (SILENT_EVENT_TYPES.has(event.type)) return;
     const employee = event.employee_id ? this.employeeName(event.employee_id) : "";
     if (event.type === "agent.task_completed") {
       this.toast(`${employee}: ${event.message ?? "اكتملت المهمة"}`, "success");
@@ -1184,6 +2230,28 @@ export class UiShell {
       this.toast("تم إيقاف جميع الوكلاء", "error");
     } else if (event.type === "agent.model_changed") {
       this.toast(event.message ?? "تم تغيير النموذج", "info");
+    } else if (event.type === "agent.meeting_started") {
+      this.toast(event.message ?? "بدأ اجتماع جديد", "info", 6000);
+    } else if (event.type === "agent.meeting_ended") {
+      const created = Array.isArray(event.data?.action_items) ? event.data.action_items.length : 0;
+      const skipped = Array.isArray(event.data?.skipped_assignees)
+        ? event.data.skipped_assignees.length
+        : 0;
+      const suffix = created ? ` · ${created} مهمة جديدة` : "";
+      const warning = skipped ? ` · ${skipped} مسند متجاهل` : "";
+      this.toast(`${event.message ?? "انتهى الاجتماع"}${suffix}${warning}`, "success", 6000);
+    } else if (event.type === "system.recovered") {
+      this.toast(event.message ?? "تمت استعادة الجلسة السابقة", "warn", 7000);
+    } else if (event.type === "system.backup_created") {
+      this.toast(event.message ?? "أُنشئت نسخة احتياطية", "success");
+    } else if (event.type === "system.settings_updated") {
+      this.toast(event.message ?? "تم تحديث الإعدادات", "info");
+    } else if (event.type.startsWith("employee.")) {
+      this.toast(event.message ?? "تم تحديث بيانات الموظف", "info");
+    } else if (event.type.startsWith("task.")) {
+      this.toast(event.message ?? "تم تحديث المهمة", "info");
+    } else if (event.type.startsWith("skill.")) {
+      this.toast(event.message ?? "تم تحديث المهارات", "info");
     }
   }
 

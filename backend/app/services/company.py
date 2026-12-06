@@ -9,7 +9,14 @@ from typing import Any
 from sqlalchemy import func, select
 
 from app.agents.prompts import EMPLOYEE_SEED, ROLE_PROMPTS
-from app.config import AGENT_MAX_CONCURRENCY, PREFERRED_MODELS
+from app.agents.tooling import resolve_assignee
+from app.config import (
+    AGENT_MAX_CONCURRENCY,
+    AGENT_MAX_STEPS,
+    AGENT_NUM_CTX,
+    AGENT_TEMPERATURE,
+    PREFERRED_MODELS,
+)
 from app.database.db import SessionLocal, ensure_schema
 from app.database.models import (
     Activity,
@@ -30,6 +37,23 @@ logger = logging.getLogger(__name__)
 
 WORKING_STATUSES = {"working", "thinking", "typing", "talking", "walking", "meeting"}
 
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "max_steps": AGENT_MAX_STEPS,
+    "temperature": AGENT_TEMPERATURE,
+    "num_ctx": AGENT_NUM_CTX,
+    "max_concurrency": AGENT_MAX_CONCURRENCY,
+    "reports_limit": 200,
+    "auto_recover": True,
+}
+
+SETTING_LIMITS: dict[str, tuple[float, float]] = {
+    "max_steps": (1, 20),
+    "temperature": (0.0, 1.0),
+    "num_ctx": (1024, 65536),
+    "max_concurrency": (1, 8),
+    "reports_limit": (20, 1000),
+}
+
 
 class Company:
     """Owns company state, agents, the task queue, events and controls."""
@@ -42,6 +66,7 @@ class Company:
         self._ollama_cache: dict[str, Any] | None = None
         self._ollama_cache_at: float = 0.0
         self._models: list[dict[str, Any]] = []
+        self._settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.runner = None  # set in init to avoid circular import
 
     # ------------------------------------------------------------------ setup
@@ -105,12 +130,27 @@ class Company:
                 db.commit()
             self._set_system(db, "paused", "false")
             self._set_system(db, "stopped", "false")
+            self._settings = self._load_settings(db)
+            recovered_failed, requeued_tasks = self._recover_tasks(db)
 
         self.runner = AgentRunner(self)
         self.paused = False
         self.stopped = False
         self.pause_event.set()
+        for task_id in requeued_tasks:
+            self.enqueue(task_id)
         await self.publish(event("agent.online", message="تم الاتصال بشركة Mustafa AI Virtual Company"))
+        if recovered_failed or requeued_tasks:
+            await self.publish(
+                event(
+                    "system.recovered",
+                    message=(
+                        f"استعادة الجلسة: {recovered_failed} مهمة متوقفة حُوّلت إلى فاشلة، "
+                        f"و{len(requeued_tasks)} مهمة أُعيد إدخالها الطابور"
+                    ),
+                    data={"failed": recovered_failed, "requeued": len(requeued_tasks)},
+                )
+            )
 
     # -------------------------------------------------------------- persistence
     @staticmethod
@@ -121,6 +161,94 @@ class Company:
         else:
             db.add(SystemState(key=key, value=value))
         db.commit()
+
+    @staticmethod
+    def _load_settings(db) -> dict[str, Any]:
+        values: dict[str, Any] = dict(DEFAULT_SETTINGS)
+        row = db.get(SystemState, "settings")
+        if row and row.value:
+            try:
+                stored = json.loads(row.value)
+            except (json.JSONDecodeError, TypeError):
+                stored = {}
+            if isinstance(stored, dict):
+                for key, value in stored.items():
+                    if key in DEFAULT_SETTINGS:
+                        try:
+                            values[key] = Company._coerce_setting(key, value)
+                        except (TypeError, ValueError):
+                            continue
+        return values
+
+    @staticmethod
+    def _coerce_setting(key: str, value: Any) -> Any:
+        if key == "auto_recover":
+            if isinstance(value, str):
+                return value.strip().lower() in {"1", "true", "yes", "on"}
+            return bool(value)
+        lowest, highest = SETTING_LIMITS[key]
+        number = float(value)
+        if key == "temperature":
+            return round(min(highest, max(lowest, number)), 3)
+        return int(min(highest, max(lowest, number)))
+
+    def setting(self, key: str, default: Any = None) -> Any:
+        if key in self._settings:
+            return self._settings[key]
+        return DEFAULT_SETTINGS.get(key, default)
+
+    def get_settings(self) -> dict[str, Any]:
+        return dict(self._settings)
+
+    async def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(self._settings)
+        changed: list[str] = []
+        errors: list[str] = []
+        for key, raw in values.items():
+            if key not in DEFAULT_SETTINGS:
+                errors.append(f"إعداد غير معروف: {key}")
+                continue
+            try:
+                merged[key] = self._coerce_setting(key, raw)
+            except (TypeError, ValueError):
+                errors.append(f"قيمة غير صالحة للإعداد {key}")
+                continue
+            if merged[key] != self._settings.get(key):
+                changed.append(key)
+        if errors and not changed:
+            raise ValueError("؛ ".join(errors))
+        self._settings = merged
+        with SessionLocal() as db:
+            self._set_system(db, "settings", json.dumps(merged, ensure_ascii=False))
+        await self.publish(
+            event(
+                "system.settings_updated",
+                message="تم تحديث إعدادات الشركة",
+                data={"settings": merged, "changed": changed, "errors": errors},
+            )
+        )
+        return merged
+
+    @staticmethod
+    def _recover_tasks(db) -> tuple[int, list[str]]:
+        """Fail orphaned running tasks and requeue work that never started."""
+        now = utcnow()
+        running = db.scalars(select(Task).where(Task.status == "running")).all()
+        for task in running:
+            task.status = "failed"
+            task.error = (
+                "توقفت المهمة بسبب إعادة تشغيل الخادم قبل اكتمالها. "
+                "أعد المحاولة من لوحة المهام."
+            )
+            task.completed_at = now
+        queued = db.scalars(select(Task).where(Task.status == "queued")).all()
+        for employee in db.scalars(select(Employee)).all():
+            if employee.status in WORKING_STATUSES and employee.current_task_id is None:
+                employee.status = "idle"
+                employee.animation_state = "idle"
+        db.commit()
+        requeue = [task.id for task in queued if task.assigned_to]
+        return len(running), requeue
 
     # ------------------------------------------------------------------ events
     async def publish(self, payload: dict[str, Any]) -> None:
@@ -277,6 +405,80 @@ class Company:
         self.enqueue(task.id)
         return task
 
+    def update_task(self, task_id: str, **fields: Any) -> Task:
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if not task:
+                raise ValueError("المهمة غير موجودة")
+            if task.status in {"completed", "cancelled"}:
+                raise ValueError("لا يمكن تعديل مهمة منتهية")
+            for key, value in fields.items():
+                if value is not None and hasattr(task, key):
+                    setattr(task, key, value)
+            db.commit()
+            db.refresh(task)
+            return task
+
+    def retry_task(self, task_id: str) -> Task:
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if not task:
+                raise ValueError("المهمة غير موجودة")
+            if task.status not in {"failed", "cancelled"}:
+                raise ValueError("يمكن إعادة محاولة المهام الفاشلة أو الملغاة فقط")
+            if not task.assigned_to:
+                raise ValueError("المهمة غير مسندة إلى موظف")
+            task.status = "queued"
+            task.error = ""
+            task.result = ""
+            task.steps = 0
+            task.started_at = None
+            task.completed_at = None
+            task.pending_action = ""
+            db.commit()
+            db.refresh(task)
+        self.enqueue(task_id)
+        return task
+
+    def reassign_task(self, task_id: str, assignee: str, note: str = "") -> Task:
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if not task:
+                raise ValueError("المهمة غير موجودة")
+            if task.status in {"completed", "cancelled"}:
+                raise ValueError("لا يمكن إعادة إسناد مهمة منتهية")
+            employee = resolve_assignee(db, assignee)
+            if employee is None:
+                raise ValueError(f"زميل غير معروف: {assignee}")
+            task.assigned_to = employee.id
+            task.model = employee.model
+            task.status = "queued"
+            task.error = ""
+            task.steps = 0
+            task.started_at = None
+            task.completed_at = None
+            db.commit()
+            db.refresh(task)
+        self.enqueue(task_id)
+        return task
+
+    def delete_task(self, task_id: str) -> bool:
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if not task:
+                return False
+            if task.status == "running":
+                raise ValueError("لا يمكن حذف مهمة قيد التنفيذ. أوقفها أولاً.")
+            db.query(ToolExecution).filter(ToolExecution.task_id == task_id).delete()
+            db.query(Message).filter(Message.task_id == task_id).delete()
+            db.query(Task).filter(Task.parent_task_id == task_id).update(
+                {"parent_task_id": None}
+            )
+            db.query(Activity).filter(Activity.task_id == task_id).delete()
+            db.delete(task)
+            db.commit()
+            return True
+
     # ------------------------------------------------------------------ control
     async def pause(self) -> None:
         self.paused = True
@@ -356,37 +558,102 @@ class Company:
                 event("agent.break_ended", employee_id=employee_id, message="عاد من استراحة القهوة")
             )
 
-    async def start_meeting(self, title: str, participants: list[str]) -> Meeting:
+    async def start_meeting(
+        self, title: str, participants: list[str], agenda: str = ""
+    ) -> Meeting:
         with SessionLocal() as db:
-            meeting = Meeting(title=title, participants=json.dumps(participants))
+            known = {
+                employee.id
+                for employee in db.scalars(
+                    select(Employee).where(Employee.archived.is_(False))
+                ).all()
+            }
+            valid = [pid for pid in participants if pid in known]
+            if not valid:
+                raise ValueError("لا يوجد مشاركون صالحون في الاجتماع")
+            meeting = Meeting(
+                title=title,
+                participants=json.dumps(valid, ensure_ascii=False),
+                agenda=agenda,
+            )
             db.add(meeting)
             db.commit()
             db.refresh(meeting)
             meeting_id = meeting.id
-        for employee_id in participants:
+        for employee_id in valid:
             await self.set_state(employee_id, status="meeting", animation="meeting", location="meeting")
         await self.publish(
             event(
                 "agent.meeting_started",
                 message=f"بدأ اجتماع: {title}",
-                data={"meeting_id": meeting_id, "participants": participants},
+                data={"meeting_id": meeting_id, "participants": valid, "agenda": agenda},
             )
         )
         return meeting
 
-    async def end_meeting(self, meeting_id: str) -> None:
+    async def end_meeting(
+        self,
+        meeting_id: str,
+        minutes: str = "",
+        action_items: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        action_items = action_items or []
         with SessionLocal() as db:
             meeting = db.get(Meeting, meeting_id)
             if not meeting:
-                return
+                raise ValueError("الاجتماع غير موجود")
+            if meeting.ended_at is not None:
+                raise ValueError("الاجتماع منتهٍ بالفعل")
             participants = json.loads(meeting.participants or "[]")
             meeting.ended_at = utcnow()
+            meeting.minutes = minutes
             db.commit()
+            title = meeting.title
+        created: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        for item in action_items:
+            raw_assignee = str(item.get("assignee") or "")
+            with SessionLocal() as db:
+                assignee = resolve_assignee(db, raw_assignee)
+            item_title = str(item.get("title") or "").strip()
+            if not item_title:
+                continue
+            if assignee is None:
+                skipped.append(raw_assignee or "—")
+                continue
+            task = self.create_task(
+                title=item_title,
+                description=(
+                    f"بند تنفيذي من اجتماع «{title}».\n{item.get('description') or ''}".strip()
+                ),
+                acceptance=str(item.get("acceptance") or ""),
+                assigned_to=assignee.id,
+                created_by="ceo",
+                priority=1,
+            )
+            created.append({"task_id": task.id, "assignee": assignee.id, "title": task.title})
+            self.enqueue(task.id)
         for employee_id in participants:
             await self.set_state(employee_id, status="idle", animation="idle", location="desk")
         await self.publish(
-            event("agent.meeting_ended", message="انتهى الاجتماع", data={"meeting_id": meeting_id})
+            event(
+                "agent.meeting_ended",
+                message=f"انتهى الاجتماع: {title}",
+                data={
+                    "meeting_id": meeting_id,
+                    "minutes": minutes[:4000],
+                    "action_items": created,
+                    "skipped_assignees": skipped,
+                },
+            )
         )
+        return {
+            "ok": True,
+            "meeting_id": meeting_id,
+            "minutes": minutes,
+            "action_items": created,
+            "skipped_assignees": skipped,
+        }
 
     async def set_model(self, employee_id: str, model: str) -> Employee:
         info = await self.refresh_ollama()
@@ -460,7 +727,11 @@ class Company:
     async def snapshot(self) -> dict[str, Any]:
         info = await self.refresh_ollama()
         with SessionLocal() as db:
-            employees = db.scalars(select(Employee).order_by(Employee.created_at)).all()
+            employees = db.scalars(
+                select(Employee)
+                .where(Employee.archived.is_(False))
+                .order_by(Employee.created_at)
+            ).all()
             tasks = db.scalars(select(Task).order_by(Task.created_at.desc()).limit(80)).all()
             activities = db.scalars(select(Activity).order_by(Activity.created_at.desc()).limit(30)).all()
             messages = db.scalars(select(Message).order_by(Message.created_at.desc()).limit(30)).all()
@@ -506,7 +777,16 @@ class Company:
                 t for t in task_dtos if t["status"] in {"queued", "running", "awaiting_approval"}
             ][:6]
             meeting_dtos = [
-                {"id": m.id, "title": m.title, "participants": json.loads(m.participants or "[]")}
+                {
+                    "id": m.id,
+                    "title": m.title,
+                    "participants": json.loads(m.participants or "[]"),
+                    "agenda": m.agenda,
+                    "minutes": m.minutes,
+                    "started_at": self._iso(m.started_at),
+                    "ended_at": self._iso(m.ended_at),
+                    "active": m.ended_at is None,
+                }
                 for m in meetings
             ]
 
@@ -517,6 +797,7 @@ class Company:
             "activities": activity_dtos,
             "messages": message_dtos,
             "meetings": meeting_dtos,
+            "settings": self.get_settings(),
             "stats": {
                 "total_employees": len(employees),
                 "active_employees": online,

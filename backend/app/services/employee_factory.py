@@ -33,7 +33,13 @@ class EmployeeFactory:
             occupied = {row.employee_id for row in db.query(Workstation).filter(Workstation.employee_id.is_not(None)).all()}
             positions = OfficeManager().positions
             requested_office = request.office_type if request.office_type in {"shared", "private"} else "shared"
-            position = next((item for item in positions if item.id not in occupied and (requested_office == "shared" or item.zone_id == "private")), None)
+            candidates = [
+                item
+                for item in positions
+                if item.id not in occupied
+                and ((item.zone_id == "private") if requested_office == "private" else (item.zone_id != "private"))
+            ]
+            position = candidates[0] if candidates else None
             if position is None and requested_office == "private":
                 raise OfficeCapacityError("لا توجد مكاتب خاصة متاحة حاليًا")
             if position is None:

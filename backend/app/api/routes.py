@@ -1,20 +1,61 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
-from sqlalchemy import select
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from sqlalchemy import or_, select
 
-from app.config import AGENT_MAX_CONCURRENCY
-from app.config import WORKSPACE_DIR
+from app.agents.tooling import (
+    TOOL_CATALOG,
+    normalize_permissions,
+    normalize_tool_name,
+    parse_pending_action,
+    resolve_assignee,
+    tools_for_employee,
+)
+from app.config import DATABASE_URL, WORKSPACE_DIR
 from app.database.db import SessionLocal
-from app.database.models import Activity, Employee, EmployeePermission, EmployeeSkill, Message, ProvisioningLog, Skill, Task, ToolExecution, Workstation, utcnow
+from app.database.models import (
+    Activity,
+    Employee,
+    EmployeePermission,
+    EmployeeSkill,
+    Meeting,
+    Message,
+    ProvisioningLog,
+    Skill,
+    Task,
+    ToolExecution,
+    Workstation,
+    new_id,
+    utcnow,
+)
 from app.events.bus import bus, event
-from app.models.schemas import BreakUpdate, HireEmployeeRequest, MeetingCreate, MessageCreate, MissionCreate, ModelUpdate, TaskDecision
+from app.models.schemas import (
+    BreakUpdate,
+    EmployeeUpdate,
+    HireEmployeeRequest,
+    MeetingCreate,
+    MeetingEnd,
+    MessageCreate,
+    MissionCreate,
+    ModelUpdate,
+    PermissionsUpdate,
+    SettingsUpdate,
+    SkillAttach,
+    SkillCreate,
+    TaskDecision,
+    TaskReassign,
+    TaskUpdate,
+)
 from app.services.company import company
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
@@ -58,6 +99,79 @@ async def _broadcast_event(payload: dict[str, Any]) -> None:
 bus.subscribe(_broadcast_event)
 
 
+def _db_path() -> Path:
+    if not DATABASE_URL.startswith("sqlite"):
+        raise HTTPException(400, "النسخ الاحتياطي مدعوم لقاعدة SQLite فقط")
+    raw = DATABASE_URL.split("sqlite:///", 1)[-1]
+    return Path(raw)
+
+
+def _parse_date(value: str | None, end: bool = False) -> datetime | None:
+    if not value:
+        return None
+    try:
+        if len(value) == 10:
+            parsed = datetime.fromisoformat(value)
+            if end:
+                parsed = parsed.replace(hour=23, minute=59, second=59)
+            return parsed.replace(tzinfo=timezone.utc)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(400, f"تاريخ غير صالح: {value}") from exc
+
+
+def _task_filters(
+    query,
+    *,
+    status: str | None = None,
+    assigned_to: str | None = None,
+    created_by: str | None = None,
+    search: str | None = None,
+):
+    if status:
+        query = query.where(Task.status == status)
+    if assigned_to:
+        query = query.where(Task.assigned_to == assigned_to)
+    if created_by:
+        query = query.where(Task.created_by == created_by)
+    if search:
+        like = f"%{search.strip()}%"
+        query = query.where(or_(Task.title.like(like), Task.description.like(like)))
+    return query
+
+
+def _result_payload(task: Task) -> dict[str, Any]:
+    try:
+        parsed = json.loads(task.result or "{}")
+    except json.JSONDecodeError:
+        parsed = {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _artifacts_for(tasks: list[Task]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    artifacts: list[dict[str, Any]] = []
+    for task in tasks:
+        for item in _result_payload(task).get("deliverables", []):
+            relative = str(item).replace("\\", "/").lstrip("/")
+            if not relative or relative in seen:
+                continue
+            candidate = (WORKSPACE_DIR / relative).resolve()
+            if candidate.is_file() and WORKSPACE_DIR.resolve() in candidate.parents:
+                seen.add(relative)
+                artifacts.append(
+                    {
+                        "name": candidate.name,
+                        "path": relative,
+                        "size": candidate.stat().st_size,
+                        "task_id": task.id,
+                        "task_title": task.title,
+                        "url": f"/api/tasks/{task.id}/artifacts/{relative}",
+                    }
+                )
+    return artifacts
+
+
 # --------------------------------------------------------------------------- health
 @router.get("/health")
 async def health() -> dict[str, Any]:
@@ -70,7 +184,8 @@ async def health() -> dict[str, Any]:
         "models": [m["name"] for m in info["models"]],
         "paused": company.paused,
         "stopped": company.stopped,
-        "max_concurrency": AGENT_MAX_CONCURRENCY,
+        "max_concurrency": company.setting("max_concurrency", 2),
+        "settings": company.get_settings(),
     }
 
 
@@ -85,11 +200,19 @@ async def state() -> dict[str, Any]:
     return await company.snapshot()
 
 
+@router.get("/tools")
+async def tools() -> list[dict[str, Any]]:
+    return [{"name": name, "description": description} for name, description in TOOL_CATALOG.items()]
+
+
 # ------------------------------------------------------------------------- employees
 @router.get("/employees")
-async def employees() -> list[dict[str, Any]]:
+async def employees(include_archived: bool = False) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        rows = db.scalars(select(Employee).order_by(Employee.created_at)).all()
+        query = select(Employee).order_by(Employee.created_at)
+        if not include_archived:
+            query = query.where(Employee.archived.is_(False))
+        rows = db.scalars(query).all()
         return [company.employee_dto(row) for row in rows]
 
 
@@ -105,13 +228,76 @@ async def hire_employee(body: HireEmployeeRequest) -> dict[str, Any]:
 @router.get("/skills")
 async def skills() -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        return [{"id": s.id, "name": s.name, "description": s.description, "version": s.version, "category": s.category} for s in db.query(Skill).order_by(Skill.name).all()]
+        return [
+            {
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "version": s.version,
+                "category": s.category,
+                "content": s.content[:2000],
+            }
+            for s in db.query(Skill).order_by(Skill.name).all()
+        ]
+
+
+@router.post("/skills", status_code=201)
+async def create_skill(body: SkillCreate) -> dict[str, Any]:
+    with SessionLocal() as db:
+        if db.query(Skill).filter(Skill.name == body.name).one_or_none():
+            raise HTTPException(409, "يوجد مهارة بهذا الاسم بالفعل")
+        skill = Skill(
+            id=new_id("skill"),
+            name=body.name,
+            description=body.description,
+            version=body.version,
+            category=body.category,
+            content=body.content,
+        )
+        db.add(skill)
+        db.commit()
+        db.refresh(skill)
+        payload = {
+            "id": skill.id,
+            "name": skill.name,
+            "description": skill.description,
+            "version": skill.version,
+            "category": skill.category,
+        }
+    await company.publish(event("skill.created", message=f"أُضيفت مهارة: {body.name}"))
+    return payload
+
+
+@router.delete("/skills/{skill_id}")
+async def delete_skill(skill_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        skill = db.get(Skill, skill_id)
+        if not skill:
+            raise HTTPException(404, "المهارة غير موجودة")
+        name = skill.name
+        db.query(EmployeeSkill).filter(EmployeeSkill.skill_id == skill_id).delete()
+        db.delete(skill)
+        db.commit()
+    await company.publish(event("skill.deleted", message=f"حُذفت مهارة: {name}"))
+    return {"ok": True}
 
 
 @router.get("/office/workstations")
 async def workstations() -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        return [{"id": w.id, "zone_id": w.zone_id, "x": w.position_x, "y": w.position_y, "z": w.position_z, "rotation": w.rotation, "status": w.status, "employee_id": w.employee_id} for w in db.query(Workstation).order_by(Workstation.id).all()]
+        return [
+            {
+                "id": w.id,
+                "zone_id": w.zone_id,
+                "x": w.position_x,
+                "y": w.position_y,
+                "z": w.position_z,
+                "rotation": w.rotation,
+                "status": w.status,
+                "employee_id": w.employee_id,
+            }
+            for w in db.query(Workstation).order_by(Workstation.id).all()
+        ]
 
 
 @router.get("/employees/{employee_id}/provisioning-status")
@@ -120,8 +306,25 @@ async def provisioning_status(employee_id: str) -> dict[str, Any]:
         employee = db.get(Employee, employee_id)
         if not employee:
             raise HTTPException(404, "الموظف غير موجود")
-        logs = db.query(ProvisioningLog).filter(ProvisioningLog.employee_id == employee_id).order_by(ProvisioningLog.created_at).all()
-        return {"employee_id": employee_id, "status": employee.provisioning_status, "logs": [{"operation": l.operation, "status": l.status, "details": l.details, "created_at": company._iso(l.created_at)} for l in logs]}
+        logs = (
+            db.query(ProvisioningLog)
+            .filter(ProvisioningLog.employee_id == employee_id)
+            .order_by(ProvisioningLog.created_at)
+            .all()
+        )
+        return {
+            "employee_id": employee_id,
+            "status": employee.provisioning_status,
+            "logs": [
+                {
+                    "operation": l.operation,
+                    "status": l.status,
+                    "details": l.details,
+                    "created_at": company._iso(l.created_at),
+                }
+                for l in logs
+            ],
+        }
 
 
 @router.get("/employees/{employee_id}")
@@ -148,14 +351,20 @@ async def employee_detail(employee_id: str) -> dict[str, Any]:
             .order_by(Message.created_at.desc())
             .limit(30)
         ).all()
-        tools = db.scalars(
+        tool_rows = db.scalars(
             select(ToolExecution)
             .where(ToolExecution.agent_id == employee_id)
             .order_by(ToolExecution.created_at.desc())
             .limit(30)
         ).all()
-        skill_rows = db.scalars(select(Skill).join(EmployeeSkill, EmployeeSkill.skill_id == Skill.id).where(EmployeeSkill.employee_id == employee_id)).all()
-        permission_rows = db.scalars(select(EmployeePermission).where(EmployeePermission.employee_id == employee_id)).all()
+        skill_rows = db.scalars(
+            select(Skill)
+            .join(EmployeeSkill, EmployeeSkill.skill_id == Skill.id)
+            .where(EmployeeSkill.employee_id == employee_id)
+        ).all()
+        permission_rows = db.scalars(
+            select(EmployeePermission).where(EmployeePermission.employee_id == employee_id)
+        ).all()
         return {
             **company.employee_dto(employee),
             "tasks": [company.task_dto(t) for t in tasks],
@@ -184,14 +393,49 @@ async def employee_detail(employee_id: str) -> dict[str, Any]:
                     "id": t.id,
                     "tool": t.tool,
                     "status": t.status,
+                    "requires_approval": t.requires_approval,
+                    "approved": t.approved,
                     "result": t.result[:1200],
                     "created_at": company._iso(t.created_at),
                 }
-                for t in tools
+                for t in tool_rows
             ],
-            "skills": [{"id": s.id, "name": s.name, "description": s.description, "version": s.version, "category": s.category} for s in skill_rows],
-            "permissions": [{"tool_name": p.tool_name, "permission_level": p.permission_level} for p in permission_rows],
+            "skills": [
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "description": s.description,
+                    "version": s.version,
+                    "category": s.category,
+                }
+                for s in skill_rows
+            ],
+            "permissions": [
+                {"tool_name": p.tool_name, "permission_level": p.permission_level}
+                for p in permission_rows
+            ],
+            "effective_tools": sorted(tools_for_employee(db, employee)),
         }
+
+
+@router.patch("/employees/{employee_id}")
+async def update_employee(employee_id: str, body: EmployeeUpdate) -> dict[str, Any]:
+    values = body.model_dump(exclude_none=True)
+    if values.get("office_type") not in {None, "shared", "private", "none"}:
+        raise HTTPException(400, "نوع المكتب غير صالح")
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee:
+            raise HTTPException(404, "الموظف غير موجود")
+        for key, value in values.items():
+            setattr(employee, key, value)
+        db.commit()
+        db.refresh(employee)
+        payload = company.employee_dto(employee)
+    await company.publish(
+        event("employee.updated", employee_id=employee_id, message="تم تحديث بيانات الموظف")
+    )
+    return payload
 
 
 @router.post("/employees/{employee_id}/archive")
@@ -204,13 +448,37 @@ async def archive_employee(employee_id: str) -> dict[str, Any]:
         employee.online = False
         employee.status = "offline"
         employee.provisioning_status = "archived"
-        workstation = db.query(Workstation).filter(Workstation.employee_id == employee_id).one_or_none()
+        workstation = (
+            db.query(Workstation).filter(Workstation.employee_id == employee_id).one_or_none()
+        )
         if workstation:
             workstation.employee_id = None
             workstation.status = "available"
         db.commit()
-    await company.publish(event("employee.archived", employee_id=employee_id, message="تمت أرشفة الموظف وتحرير المكتب"))
+    await company.publish(
+        event("employee.archived", employee_id=employee_id, message="تمت أرشفة الموظف وتحرير المكتب")
+    )
     return {"ok": True, "employee_id": employee_id, "archived": True}
+
+
+@router.post("/employees/{employee_id}/restore")
+async def restore_employee(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee:
+            raise HTTPException(404, "الموظف غير موجود")
+        employee.archived = False
+        employee.online = True
+        employee.status = "idle"
+        employee.animation_state = "idle"
+        employee.provisioning_status = "active"
+        db.commit()
+        db.refresh(employee)
+        payload = company.employee_dto(employee)
+    await company.publish(
+        event("employee.restored", employee_id=employee_id, message="أُعيد الموظف إلى العمل")
+    )
+    return payload
 
 
 @router.get("/employees/{employee_id}/permissions")
@@ -218,7 +486,87 @@ async def employee_permissions(employee_id: str) -> list[dict[str, Any]]:
     with SessionLocal() as db:
         if not db.get(Employee, employee_id):
             raise HTTPException(404, "الموظف غير موجود")
-        return [{"tool_name": p.tool_name, "permission_level": p.permission_level} for p in db.query(EmployeePermission).filter(EmployeePermission.employee_id == employee_id).all()]
+        return [
+            {"tool_name": p.tool_name, "permission_level": p.permission_level}
+            for p in db.query(EmployeePermission)
+            .filter(EmployeePermission.employee_id == employee_id)
+            .all()
+        ]
+
+
+@router.put("/employees/{employee_id}/permissions")
+async def update_permissions(employee_id: str, body: PermissionsUpdate) -> dict[str, Any]:
+    normalized = normalize_permissions(body.tools)
+    unknown = [tool for tool in body.tools if normalize_tool_name(tool) not in TOOL_CATALOG]
+    with SessionLocal() as db:
+        if not db.get(Employee, employee_id):
+            raise HTTPException(404, "الموظف غير موجود")
+        db.query(EmployeePermission).filter(
+            EmployeePermission.employee_id == employee_id
+        ).delete()
+        for tool in normalized:
+            db.add(
+                EmployeePermission(
+                    employee_id=employee_id, tool_name=tool, permission_level="allow"
+                )
+            )
+        db.commit()
+    await company.publish(
+        event(
+            "employee.permissions_updated",
+            employee_id=employee_id,
+            message=f"حُدّثت صلاحيات الموظف ({len(normalized)} أداة)",
+            data={"tools": normalized, "ignored": unknown},
+        )
+    )
+    return {"ok": True, "tools": normalized, "ignored": unknown}
+
+
+@router.post("/employees/{employee_id}/skills")
+async def attach_skill(employee_id: str, body: SkillAttach) -> dict[str, Any]:
+    with SessionLocal() as db:
+        if not db.get(Employee, employee_id):
+            raise HTTPException(404, "الموظف غير موجود")
+        skill = db.get(Skill, body.skill_id)
+        if not skill:
+            raise HTTPException(404, "المهارة غير موجودة")
+        existing = (
+            db.query(EmployeeSkill)
+            .filter(
+                EmployeeSkill.employee_id == employee_id,
+                EmployeeSkill.skill_id == body.skill_id,
+            )
+            .one_or_none()
+        )
+        if existing:
+            raise HTTPException(409, "المهارة مرتبطة بالموظف بالفعل")
+        db.add(EmployeeSkill(employee_id=employee_id, skill_id=body.skill_id))
+        db.commit()
+        name = skill.name
+    await company.publish(
+        event("employee.skill_attached", employee_id=employee_id, message=f"أُضيفت مهارة: {name}")
+    )
+    return {"ok": True, "skill_id": body.skill_id}
+
+
+@router.delete("/employees/{employee_id}/skills/{skill_id}")
+async def detach_skill(employee_id: str, skill_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        deleted = (
+            db.query(EmployeeSkill)
+            .filter(
+                EmployeeSkill.employee_id == employee_id,
+                EmployeeSkill.skill_id == skill_id,
+            )
+            .delete()
+        )
+        db.commit()
+    if not deleted:
+        raise HTTPException(404, "الارتباط غير موجود")
+    await company.publish(
+        event("employee.skill_detached", employee_id=employee_id, message="أُزيلت مهارة عن الموظف")
+    )
+    return {"ok": True}
 
 
 @router.patch("/employees/{employee_id}/model")
@@ -247,11 +595,22 @@ async def end_break(employee_id: str) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------ tasks
 @router.get("/tasks")
-async def tasks(status_filter: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+async def tasks(
+    status_filter: str | None = None,
+    assigned_to: str | None = None,
+    created_by: str | None = None,
+    search: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        query = select(Task).order_by(Task.created_at.desc()).limit(min(limit, 300))
-        if status_filter:
-            query = query.where(Task.status == status_filter)
+        query = select(Task).order_by(Task.created_at.desc()).limit(min(max(limit, 1), 500))
+        query = _task_filters(
+            query,
+            status=status_filter,
+            assigned_to=assigned_to,
+            created_by=created_by,
+            search=search,
+        )
         rows = db.scalars(query).all()
         return [company.task_dto(t) for t in rows]
 
@@ -264,6 +623,24 @@ async def create_mission(body: MissionCreate) -> dict[str, Any]:
     return company.task_dto(task)
 
 
+@router.get("/approvals")
+async def approvals() -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Task)
+            .where(Task.status == "awaiting_approval")
+            .order_by(Task.created_at.desc())
+        ).all()
+        return [
+            {
+                **company.task_dto(t),
+                "pending_action": parse_pending_action(t.pending_action),
+                "employee": (db.get(Employee, t.assigned_to).name if t.assigned_to else None),
+            }
+            for t in rows
+        ]
+
+
 @router.get("/tasks/{task_id}")
 async def task_detail(task_id: str) -> dict[str, Any]:
     with SessionLocal() as db:
@@ -271,30 +648,93 @@ async def task_detail(task_id: str) -> dict[str, Any]:
         if not task:
             raise HTTPException(404, "المهمة غير موجودة")
         children = db.scalars(select(Task).where(Task.parent_task_id == task_id)).all()
-        tools = db.scalars(
-            select(ToolExecution).where(ToolExecution.task_id == task_id).order_by(ToolExecution.created_at)
+        tool_rows = db.scalars(
+            select(ToolExecution)
+            .where(ToolExecution.task_id == task_id)
+            .order_by(ToolExecution.created_at)
         ).all()
-        result_payload: dict[str, Any] = {}
-        try:
-            parsed = json.loads(task.result or "{}")
-            if isinstance(parsed, dict):
-                result_payload = parsed
-        except json.JSONDecodeError:
-            pass
-        artifacts = []
-        for item in result_payload.get("deliverables", []):
-            relative = str(item).replace("\\", "/").lstrip("/")
-            candidate = (WORKSPACE_DIR / relative).resolve()
-            if candidate.is_file() and WORKSPACE_DIR.resolve() in candidate.parents:
-                artifacts.append({"name": candidate.name, "path": relative, "url": f"/api/tasks/{task_id}/artifacts/{relative}"})
+        artifacts = _artifacts_for([task])
         return {
             **company.task_dto(task),
+            "pending_action": parse_pending_action(task.pending_action),
             "artifacts": artifacts,
             "children": [company.task_dto(c) for c in children],
             "tool_executions": [
-                {"id": t.id, "tool": t.tool, "status": t.status, "result": t.result[:1200]} for t in tools
+                {
+                    "id": t.id,
+                    "tool": t.tool,
+                    "status": t.status,
+                    "requires_approval": t.requires_approval,
+                    "approved": t.approved,
+                    "result": t.result[:1200],
+                    "created_at": company._iso(t.created_at),
+                }
+                for t in tool_rows
             ],
         }
+
+
+@router.patch("/tasks/{task_id}")
+async def update_task(task_id: str, body: TaskUpdate) -> dict[str, Any]:
+    try:
+        task = company.update_task(task_id, **body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event("task.updated", task_id=task_id, message="تم تحديث بيانات المهمة")
+    )
+    return company.task_dto(task)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str) -> dict[str, Any]:
+    if not company.runner:
+        raise HTTPException(409, "المنفذ غير جاهز")
+    cancelled = await company.runner.cancel(task_id)
+    if not cancelled:
+        raise HTTPException(409, "لا يمكن إلغاء هذه المهمة في حالتها الحالية")
+    return {"ok": True, "task_id": task_id, "status": "cancelled"}
+
+
+@router.post("/tasks/{task_id}/retry")
+async def retry_task(task_id: str) -> dict[str, Any]:
+    try:
+        task = company.retry_task(task_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event("task.retried", task_id=task_id, message="أُعيدت المهمة إلى قائمة الانتظار")
+    )
+    return company.task_dto(task)
+
+
+@router.post("/tasks/{task_id}/reassign")
+async def reassign_task(task_id: str, body: TaskReassign) -> dict[str, Any]:
+    try:
+        task = company.reassign_task(task_id, body.assignee, body.note)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event(
+            "task.reassigned",
+            employee_id=task.assigned_to,
+            task_id=task_id,
+            message=f"أُعيد إسناد المهمة إلى {task.assigned_to}",
+        )
+    )
+    return company.task_dto(task)
+
+
+@router.delete("/tasks/{task_id}")
+async def delete_task(task_id: str) -> dict[str, Any]:
+    try:
+        deleted = company.delete_task(task_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "المهمة غير موجودة")
+    await company.publish(event("task.deleted", task_id=task_id, message="حُذفت المهمة"))
+    return {"ok": True, "task_id": task_id}
 
 
 @router.get("/tasks/{task_id}/artifacts/{file_path:path}")
@@ -310,45 +750,33 @@ async def task_artifact(task_id: str, file_path: str) -> FileResponse:
 
 @router.post("/tasks/{task_id}/approve")
 async def approve_task(task_id: str, body: TaskDecision) -> dict[str, Any]:
-    with SessionLocal() as db:
-        task = db.get(Task, task_id)
-        if not task:
-            raise HTTPException(404, "المهمة غير موجودة")
-        if task.status != "awaiting_approval":
-            raise HTTPException(409, "المهمة ليست بانتظار الموافقة")
-        task.status = "completed"
-        task.result = json.dumps(
-            {"summary": "وافق المدير التنفيذي على العملية", "verification": body.note}, ensure_ascii=False
-        )
-        task.completed_at = utcnow()
-        db.commit()
-        dto = company.task_dto(task)
-    await company.publish(
-        event("agent.approval_granted", task_id=task_id, message="وافق المدير التنفيذي على العملية المطلوبة")
-    )
-    return dto
+    if not company.runner:
+        raise HTTPException(409, "المنفذ غير جاهز")
+    try:
+        result = await company.runner.resolve_approval(task_id, True, body.note)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return result
 
 
 @router.post("/tasks/{task_id}/reject")
 async def reject_task(task_id: str, body: TaskDecision) -> dict[str, Any]:
-    with SessionLocal() as db:
-        task = db.get(Task, task_id)
-        if not task:
-            raise HTTPException(404, "المهمة غير موجودة")
-        task.status = "failed"
-        task.error = "رفض المدير التنفيذي: " + (body.note or "بدون ملاحظات")
-        task.completed_at = utcnow()
-        db.commit()
-        dto = company.task_dto(task)
-    await company.publish(event("agent.approval_rejected", task_id=task_id, message="رفض المدير التنفيذي العملية"))
-    return dto
+    if not company.runner:
+        raise HTTPException(409, "المنفذ غير جاهز")
+    try:
+        result = await company.runner.resolve_approval(task_id, False, body.note)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return result
 
 
 # ------------------------------------------------------------------------- activity
 @router.get("/activity")
 async def activity(limit: int = 50) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        rows = db.scalars(select(Activity).order_by(Activity.created_at.desc()).limit(min(limit, 200))).all()
+        rows = db.scalars(
+            select(Activity).order_by(Activity.created_at.desc()).limit(min(limit, 300))
+        ).all()
         return [
             {
                 "id": a.id,
@@ -366,7 +794,9 @@ async def activity(limit: int = 50) -> list[dict[str, Any]]:
 @router.get("/messages")
 async def messages(limit: int = 50) -> list[dict[str, Any]]:
     with SessionLocal() as db:
-        rows = db.scalars(select(Message).order_by(Message.created_at.desc()).limit(min(limit, 200))).all()
+        rows = db.scalars(
+            select(Message).order_by(Message.created_at.desc()).limit(min(limit, 300))
+        ).all()
         return [
             {
                 "id": m.id,
@@ -395,12 +825,22 @@ async def send_message(body: MessageCreate) -> dict[str, Any]:
         priority=1,
     )
     with SessionLocal() as db:
-        message = Message(sender_id=body.sender_id, recipient_id=body.recipient_id, task_id=task.id, content=body.content)
+        message = Message(
+            sender_id=body.sender_id,
+            recipient_id=body.recipient_id,
+            task_id=task.id,
+            content=body.content,
+        )
         db.add(message)
         db.commit()
         db.refresh(message)
     await company.assign_task(task, message=f"رسالة جديدة من {body.sender_id}")
-    return {"id": message.id, "task_id": task.id, "recipient_id": body.recipient_id, "content": body.content}
+    return {
+        "id": message.id,
+        "task_id": task.id,
+        "recipient_id": body.recipient_id,
+        "content": body.content,
+    }
 
 
 # ------------------------------------------------------------------------ controls
@@ -423,54 +863,320 @@ async def stop() -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------- meetings
+def _meeting_dto(meeting: Meeting) -> dict[str, Any]:
+    return {
+        "id": meeting.id,
+        "title": meeting.title,
+        "participants": json.loads(meeting.participants or "[]"),
+        "agenda": meeting.agenda,
+        "minutes": meeting.minutes,
+        "started_at": company._iso(meeting.started_at),
+        "ended_at": company._iso(meeting.ended_at),
+        "active": meeting.ended_at is None,
+    }
+
+
+@router.get("/meetings")
+async def list_meetings(limit: int = 100, active_only: bool = False) -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        query = (
+            select(Meeting).order_by(Meeting.started_at.desc()).limit(min(max(limit, 1), 500))
+        )
+        if active_only:
+            query = query.where(Meeting.ended_at.is_(None))
+        return [_meeting_dto(m) for m in db.scalars(query).all()]
+
+
 @router.post("/meetings")
 async def start_meeting(body: MeetingCreate) -> dict[str, Any]:
-    participants = [p for p in body.participants if p in {"ceo-assistant", "cto", "developer", "qa-engineer"}]
+    with SessionLocal() as db:
+        participants: list[str] = []
+        for raw in body.participants:
+            employee = resolve_assignee(db, raw)
+            if employee and employee.id not in participants:
+                participants.append(employee.id)
+        if not participants:
+            seed = ["ceo-assistant", "cto"]
+            participants = [
+                e.id
+                for e in db.scalars(
+                    select(Employee).where(Employee.id.in_(seed), Employee.archived.is_(False))
+                ).all()
+            ]
     if not participants:
-        participants = ["ceo-assistant", "cto"]
-    meeting = await company.start_meeting(body.title, participants)
-    return {"id": meeting.id, "title": meeting.title, "participants": participants}
+        raise HTTPException(400, "لا يوجد مشاركون صالحون في الاجتماع")
+    try:
+        meeting = await company.start_meeting(body.title, participants, body.agenda)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _meeting_dto(meeting)
 
 
 @router.post("/meetings/{meeting_id}/end")
-async def end_meeting(meeting_id: str) -> dict[str, Any]:
-    await company.end_meeting(meeting_id)
-    return {"ok": True}
+async def end_meeting(meeting_id: str, body: MeetingEnd) -> dict[str, Any]:
+    try:
+        result = await company.end_meeting(
+            meeting_id,
+            minutes=body.minutes,
+            action_items=[item.model_dump() for item in body.action_items],
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+# --------------------------------------------------------------------------- audit
+@router.get("/audit")
+async def audit(
+    agent_id: str | None = None,
+    tool: str | None = None,
+    status_filter: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    start_dt = _parse_date(start)
+    end_dt = _parse_date(end, end=True)
+    with SessionLocal() as db:
+        query = select(ToolExecution)
+        if agent_id:
+            query = query.where(ToolExecution.agent_id == agent_id)
+        if tool:
+            query = query.where(ToolExecution.tool == tool)
+        if status_filter:
+            query = query.where(ToolExecution.status == status_filter)
+        if start_dt:
+            query = query.where(ToolExecution.created_at >= start_dt)
+        if end_dt:
+            query = query.where(ToolExecution.created_at <= end_dt)
+        total = len(db.scalars(query).all())
+        rows = db.scalars(
+            query.order_by(ToolExecution.created_at.desc())
+            .offset(max(offset, 0))
+            .limit(min(max(limit, 1), 500))
+        ).all()
+        employees = {e.id: e.name for e in db.scalars(select(Employee)).all()}
+        return {
+            "total": total,
+            "items": [
+                {
+                    "id": t.id,
+                    "agent_id": t.agent_id,
+                    "agent_name": employees.get(t.agent_id, t.agent_id),
+                    "task_id": t.task_id,
+                    "tool": t.tool,
+                    "status": t.status,
+                    "requires_approval": t.requires_approval,
+                    "approved": t.approved,
+                    "args": json.loads(t.args or "{}"),
+                    "result": t.result[:2000],
+                    "created_at": company._iso(t.created_at),
+                }
+                for t in rows
+            ],
+        }
+
+
+@router.get("/audit.csv")
+async def audit_csv(
+    agent_id: str | None = None,
+    tool: str | None = None,
+    status_filter: str | None = None,
+) -> StreamingResponse:
+    data = await audit(agent_id=agent_id, tool=tool, status_filter=status_filter, limit=500)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        ["id", "agent_id", "agent_name", "task_id", "tool", "status", "requires_approval", "approved", "created_at"]
+    )
+    for item in data["items"]:
+        writer.writerow(
+            [
+                item["id"],
+                item["agent_id"],
+                item["agent_name"],
+                item["task_id"] or "",
+                item["tool"],
+                item["status"],
+                item["requires_approval"],
+                item["approved"],
+                item["created_at"] or "",
+            ]
+        )
+    content = "\ufeff" + buffer.getvalue()
+    return StreamingResponse(
+        io.BytesIO(content.encode("utf-8")),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=audit.csv"},
+    )
+
+
+# ------------------------------------------------------------------------- settings
+@router.get("/settings")
+async def get_settings() -> dict[str, Any]:
+    return {
+        "values": company.get_settings(),
+        "limits": {
+            "max_steps": {"min": 1, "max": 20, "type": "int"},
+            "temperature": {"min": 0.0, "max": 1.0, "type": "float"},
+            "num_ctx": {"min": 1024, "max": 65536, "type": "int"},
+            "max_concurrency": {"min": 1, "max": 8, "type": "int"},
+            "reports_limit": {"min": 20, "max": 1000, "type": "int"},
+            "auto_recover": {"type": "bool"},
+        },
+    }
+
+
+@router.put("/settings")
+async def update_settings(body: SettingsUpdate) -> dict[str, Any]:
+    try:
+        values = await company.update_settings(body.values)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "values": values}
+
+
+# -------------------------------------------------------------------------- backup
+@router.get("/backups")
+async def list_backups() -> list[dict[str, Any]]:
+    folder = _db_path().parent / "backups"
+    if not folder.exists():
+        return []
+    return [
+        {"name": path.name, "size": path.stat().st_size, "created_at": company._iso(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))}
+        for path in sorted(folder.glob("company-*.db"), reverse=True)
+    ]
+
+
+@router.post("/backups", status_code=201)
+async def create_backup() -> dict[str, Any]:
+    source = _db_path()
+    if not source.exists():
+        raise HTTPException(404, "قاعدة البيانات غير موجودة")
+    folder = source.parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    destination = folder / f"company-{stamp}.db"
+    with sqlite3.connect(source) as src, sqlite3.connect(destination) as dst:
+        src.backup(dst)
+    await company.publish(
+        event("system.backup_created", message=f"أُنشئ نسخ احتياطي: {destination.name}")
+    )
+    return {
+        "ok": True,
+        "name": destination.name,
+        "size": destination.stat().st_size,
+    }
+
+
+@router.get("/backups/{name}")
+async def download_backup(name: str) -> FileResponse:
+    folder = (_db_path().parent / "backups").resolve()
+    candidate = (folder / name).resolve()
+    if folder not in candidate.parents or candidate.suffix != ".db" or not candidate.is_file():
+        raise HTTPException(404, "النسخة الاحتياطية غير موجودة")
+    return FileResponse(candidate, filename=candidate.name)
 
 
 # -------------------------------------------------------------------------- reports
+def _report_data(
+    db,
+    *,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+    employee_id: str | None,
+) -> dict[str, Any]:
+    query = select(Task).where(Task.status.in_(["completed", "failed"]))
+    if start_dt:
+        query = query.where(Task.completed_at >= start_dt)
+    if end_dt:
+        query = query.where(Task.completed_at <= end_dt)
+    if employee_id:
+        query = query.where(Task.assigned_to == employee_id)
+    limit = int(company.setting("reports_limit", 200))
+    rows = db.scalars(query.order_by(Task.completed_at.desc()).limit(limit)).all()
+    employees = db.scalars(select(Employee)).all()
+    by_agent: list[dict[str, Any]] = []
+    for employee in employees:
+        completed = [t for t in rows if t.assigned_to == employee.id and t.status == "completed"]
+        failed = [t for t in rows if t.assigned_to == employee.id and t.status == "failed"]
+        by_agent.append(
+            {
+                "employee_id": employee.id,
+                "name": employee.name,
+                "completed": len(completed),
+                "failed": len(failed),
+                "latest": company.task_dto(completed[0]) if completed else None,
+            }
+        )
+    recent = [company.task_dto(t) for t in rows][:40]
+    artifacts = _artifacts_for([t for t in rows if t.status == "completed"])
+    return {
+        "generated_at": utcnow().isoformat(),
+        "by_agent": by_agent,
+        "recent": recent,
+        "artifacts": artifacts,
+        "totals": {
+            "completed": sum(1 for t in rows if t.status == "completed"),
+            "failed": sum(1 for t in rows if t.status == "failed"),
+        },
+        "filters": {
+            "start": start_dt.isoformat() if start_dt else None,
+            "end": end_dt.isoformat() if end_dt else None,
+            "employee_id": employee_id,
+        },
+    }
+
+
 @router.get("/reports")
-async def reports() -> dict[str, Any]:
+async def reports(
+    start: str | None = None,
+    end: str | None = None,
+    employee_id: str | None = None,
+) -> dict[str, Any]:
+    start_dt = _parse_date(start)
+    end_dt = _parse_date(end, end=True)
     with SessionLocal() as db:
-        employees = db.scalars(select(Employee)).all()
-        tasks = db.scalars(select(Task).order_by(Task.completed_at.desc()).limit(200)).all()
-        by_agent: list[dict[str, Any]] = []
-        for employee in employees:
-            completed = [t for t in tasks if t.assigned_to == employee.id and t.status == "completed"]
-            failed = [t for t in tasks if t.assigned_to == employee.id and t.status == "failed"]
-            by_agent.append(
-                {
-                    "employee_id": employee.id,
-                    "name": employee.name,
-                    "completed": len(completed),
-                    "failed": len(failed),
-                    "latest": company.task_dto(completed[0]) if completed else None,
-                }
-            )
-        recent = [
-            company.task_dto(t)
-            for t in tasks
-            if t.status in {"completed", "failed"} and t.assigned_to is not None
-        ][:30]
-        return {
-            "generated_at": utcnow().isoformat(),
-            "by_agent": by_agent,
-            "recent": recent,
-            "totals": {
-                "completed": sum(1 for t in tasks if t.status == "completed"),
-                "failed": sum(1 for t in tasks if t.status == "failed"),
-            },
-        }
+        return _report_data(db, start_dt=start_dt, end_dt=end_dt, employee_id=employee_id)
+
+
+@router.get("/reports.csv")
+async def reports_csv(
+    start: str | None = None,
+    end: str | None = None,
+    employee_id: str | None = None,
+) -> StreamingResponse:
+    data = await reports(start=start, end=end, employee_id=employee_id)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["task_id", "title", "assignee", "status", "completed_at", "summary"])
+    for task in data["recent"]:
+        summary = _result_payload_for_dto(task).get("summary", "")
+        writer.writerow(
+            [
+                task["id"],
+                task["title"],
+                task["assigned_to"] or "",
+                task["status"],
+                task["completed_at"] or "",
+                summary,
+            ]
+        )
+    content = "\ufeff" + buffer.getvalue()
+    return StreamingResponse(
+        io.BytesIO(content.encode("utf-8")),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=reports.csv"},
+    )
+
+
+def _result_payload_for_dto(task: dict[str, Any]) -> dict[str, Any]:
+    try:
+        parsed = json.loads(task.get("result") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 # ------------------------------------------------------------------------- websocket

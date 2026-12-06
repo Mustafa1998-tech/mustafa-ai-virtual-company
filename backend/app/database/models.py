@@ -66,6 +66,7 @@ class Task(Base):
     model: Mapped[str] = mapped_column(String(120), default="")
     result: Mapped[str] = mapped_column(Text, default="")
     error: Mapped[str] = mapped_column(Text, default="")
+    pending_action: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -116,6 +117,8 @@ class Meeting(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("meet"))
     title: Mapped[str] = mapped_column(String(200))
     participants: Mapped[str] = mapped_column(Text, default="[]")
+    agenda: Mapped[str] = mapped_column(Text, default="")
+    minutes: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

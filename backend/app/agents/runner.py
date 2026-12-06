@@ -10,6 +10,14 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 
 from app.agents.prompts import ALLOWED_TOOLS, build_system_prompt, build_user_prompt
+from app.agents.tooling import (
+    build_profile,
+    dump_pending_action,
+    normalize_tool_name,
+    parse_pending_action,
+    resolve_assignee,
+    tools_for_employee,
+)
 from app.config import (
     AGENT_MAX_CONCURRENCY,
     AGENT_MAX_STEPS,
@@ -27,11 +35,18 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-VALID_EMPLOYEES = {"ceo-assistant", "cto", "developer", "qa-engineer"}
-
 
 class AgentFailure(RuntimeError):
     pass
+
+
+class ApprovalPending(RuntimeError):
+    """Raised when a sensitive action needs a real CEO decision."""
+
+    def __init__(self, approval_task_id: str, action: str) -> None:
+        super().__init__(action)
+        self.approval_task_id = approval_task_id
+        self.action = action
 
 
 @dataclass
@@ -134,6 +149,41 @@ class AgentRunner:
                 .order_by(Message.created_at.desc())
                 .limit(8)
             ).all()
+            related_ids = [item.id for item in related]
+            if task.parent_task_id:
+                related_ids.append(task.parent_task_id)
+            tool_rows = (
+                db.scalars(
+                    select(ToolExecution)
+                    .where(ToolExecution.task_id.in_(related_ids))
+                    .order_by(ToolExecution.created_at.desc())
+                    .limit(10)
+                ).all()
+                if related_ids
+                else []
+            )
+            approvals = (
+                db.scalars(
+                    select(Task)
+                    .where(
+                        (Task.status == "awaiting_approval")
+                        & (
+                            (Task.assigned_to == employee.id)
+                            | (Task.parent_task_id == task.id)
+                            | (Task.parent_task_id == task.parent_task_id)
+                        )
+                    )
+                    .order_by(Task.created_at.desc())
+                    .limit(5)
+                ).all()
+                if task.parent_task_id
+                else db.scalars(
+                    select(Task)
+                    .where((Task.status == "awaiting_approval") & (Task.assigned_to == employee.id))
+                    .order_by(Task.created_at.desc())
+                    .limit(5)
+                ).all()
+            )
             lines = ["المهام ذات الصلة:"]
             for item in related:
                 lines.append(
@@ -145,6 +195,31 @@ class AgentRunner:
                 lines.append("آخر رسائل العمل:")
                 for message in messages:
                     lines.append(f"- {message.sender_id} → {message.recipient_id}: {message.content[:260]}")
+            if tool_rows:
+                lines.append("")
+                lines.append("آخر أدوات نُفّذت فعلياً في هذه المهمة أو مهامها الفرعية:")
+                for row in reversed(tool_rows):
+                    lines.append(
+                        f"- [{row.status}] {row.tool} على [{row.task_id}]: {(row.result or '')[:240]}"
+                    )
+            if approvals:
+                lines.append("")
+                lines.append("طلبات موافقة معلّقة:")
+                for approval in approvals:
+                    lines.append(
+                        f"- [{approval.id}] {approval.title} | الحالة: {approval.status}"
+                    )
+            approved_children = [
+                item
+                for item in related
+                if item.status == "completed" and item.parent_task_id in {task.id, task.parent_task_id}
+                and (item.result or "").startswith("{")
+            ]
+            if approved_children:
+                lines.append("")
+                lines.append("عمليات تمت الموافقة عليها ونُفّذت (لا تطلب موافقة عليها مرة أخرى):")
+                for item in approved_children[:3]:
+                    lines.append(f"- {item.title}: {(item.result or '')[:240]}")
             lines.append("")
             lines.append("ملفات مساحة العمل:")
             listing = workspace.list_files(".")
@@ -161,6 +236,7 @@ class AgentRunner:
         result: str,
         status: str = "ok",
         requires_approval: bool = False,
+        approved: bool = False,
     ) -> None:
         with SessionLocal() as db:
             db.add(
@@ -172,6 +248,7 @@ class AgentRunner:
                     result=result[:8000],
                     status=status,
                     requires_approval=requires_approval,
+                    approved=approved,
                 )
             )
             db.commit()
@@ -185,17 +262,29 @@ class AgentRunner:
         context_block: str,
         tool_results: list[str],
     ) -> dict[str, Any]:
-        system = build_system_prompt(employee)
+        with SessionLocal() as db:
+            profile = build_profile(db, employee)
+        max_steps = int(self.company.setting("max_steps", AGENT_MAX_STEPS))
+        system = build_system_prompt(
+            employee,
+            allowed=profile.allowed,
+            directory=profile.directory,
+            skills=profile.skills,
+        )
         user = build_user_prompt(
-            task, employee_id=employee.id, context_block=context_block, tool_results=tool_results
+            task,
+            employee_id=employee.id,
+            context_block=context_block,
+            tool_results=tool_results,
+            max_steps=max_steps,
         )
         conversation = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         content = await ollama.chat(
             model=employee.model,
             messages=conversation,
             json_mode=True,
-            temperature=AGENT_TEMPERATURE,
-            num_ctx=AGENT_NUM_CTX,
+            temperature=float(self.company.setting("temperature", AGENT_TEMPERATURE)),
+            num_ctx=int(self.company.setting("num_ctx", AGENT_NUM_CTX)),
         )
         try:
             return extract_json(content)
@@ -263,6 +352,8 @@ class AgentRunner:
             try:
                 outcome = await self._agent_loop(task, employee)
                 await self._complete(task, employee, outcome.final)
+            except ApprovalPending as exc:
+                await self._pause_for_approval(task, employee, exc)
             except asyncio.CancelledError:
                 raise
             except (AgentFailure, OllamaError, ValueError) as exc:
@@ -279,8 +370,9 @@ class AgentRunner:
         wrote_file = False
         tests_ok = False
         delegated = False
+        max_steps = int(self.company.setting("max_steps", AGENT_MAX_STEPS))
 
-        for step in range(AGENT_MAX_STEPS):
+        for step in range(max_steps):
             await self._wait_if_paused(task)
             if self.company.stopped:
                 raise AgentFailure("تم إيقاف الوكلاء")
@@ -290,6 +382,11 @@ class AgentRunner:
                 fresh = db.get(Employee, employee.id)
                 if fresh:
                     employee.model = fresh.model
+                    employee.is_manager = fresh.is_manager
+                    employee.title = fresh.title
+                    employee.department = fresh.department
+                profile = build_profile(db, employee)
+                allowed = profile.allowed
 
             await self.company.set_state(employee.id, status="thinking", animation="thinking")
             await self.company.publish(
@@ -330,7 +427,7 @@ class AgentRunner:
                 )
 
             if tool_name == "finish_task":
-                violation = self._validate_finish(employee.id, tool_results)
+                violation = self._validate_finish(employee, allowed, tool_results)
                 if violation:
                     tool_results.append(f"finish_task مرفوض: {violation}")
                     continue
@@ -374,7 +471,8 @@ class AgentRunner:
 
         # Step budget exhausted: finalize only when the work itself is verifiably done.
         return self._salvage(
-            employee_id=employee.id,
+            employee=employee,
+            allowed=allowed,
             tool_results=tool_results,
             wrote_file=wrote_file,
             tests_ok=tests_ok,
@@ -384,43 +482,48 @@ class AgentRunner:
     def _salvage(
         self,
         *,
-        employee_id: str,
+        employee: Employee,
+        allowed: set[str],
         tool_results: list[str],
         wrote_file: bool,
         tests_ok: bool,
         delegated: bool,
     ) -> ToolOutcome:
         joined = "\n".join(tool_results)
-        if employee_id in {"ceo-assistant", "cto"} and delegated:
+        files = sorted(set(re.findall(r"write_file: تمت كتابة ([^\s(]+)", joined)))[:10]
+        if delegated:
             return ToolOutcome(
                 finished=True,
                 text="salvaged",
                 final={
                     "summary": "تم تحليل المهمة وإحالة الأعمال إلى الفريق عبر مهام حقيقية مسجلة. التفاصيل في سجل الإحالات.",
-                    "deliverables": ["مهام مُسندة إلى الموظفين المختصين"],
+                    "deliverables": files or ["مهام مُسندة إلى الموظفين المختصين"],
                     "verification": "تم إنشاء المهام في قاعدة البيانات وبدأ تنفيذها في قائمة الانتظار.",
                     "tool_results": tool_results[-3:],
                 },
             )
-        if employee_id == "developer" and wrote_file and tests_ok:
-            files = re.findall(r"write_file: تمت كتابة ([^\s(]+)", joined)
+        if wrote_file:
             return ToolOutcome(
                 finished=True,
                 text="salvaged",
                 final={
-                    "summary": "أنجز المطور الملفات المطلوبة وشغّل الاختبارات بنجاح.",
-                    "deliverables": sorted(set(files))[:10],
-                    "verification": "تم تشغيل pytest داخل مساحة العمل وكانت النتيجة ناجحة.",
+                    "summary": f"أنجز {employee.name} الملفات المطلوبة داخل مساحة العمل.",
+                    "deliverables": files,
+                    "verification": (
+                        "تم تشغيل pytest داخل مساحة العمل وكانت النتيجة ناجحة."
+                        if tests_ok
+                        else "كُتبت الملفات فعلياً، ولم تُسجَّل نتيجة اختبار ناجحة."
+                    ),
                     "tool_results": tool_results[-3:],
                 },
             )
-        if employee_id == "qa-engineer" and any(k in joined for k in ("run_tests", "http_check", "read_file")):
+        if any(key in joined for key in ("run_tests:", "http_check:", "read_file:")):
             return ToolOutcome(
                 finished=True,
                 text="salvaged",
                 final={
-                    "summary": "نفّذ مهندس الجودة فحوصات فعلية داخل مساحة العمل. التفاصيل الكاملة في سجل الأدوات.",
-                    "deliverables": ["تقرير فحص QA"],
+                    "summary": f"نفّذ {employee.name} فحوصات فعلية داخل مساحة العمل قبل انتهاء ميزانية الخطوات.",
+                    "deliverables": ["تقرير فحص"],
                     "verification": "تمت قراءة الملفات و/أو تشغيل الاختبارات فعلياً.",
                     "tool_results": tool_results[-3:],
                 },
@@ -445,18 +548,36 @@ class AgentRunner:
         }
 
     @staticmethod
-    def _validate_finish(employee_id: str, tool_results: list[str]) -> str:
+    def _validate_finish(employee: Employee, allowed: set[str], tool_results: list[str]) -> str:
         joined = "\n".join(tool_results)
-        if employee_id == "ceo-assistant" and "delegate_task" not in joined:
-            return "مساعد المدير التنفيذي يجب أن يُحيل مهمة واحدة على الأقل قبل الإغلاق."
-        if employee_id == "cto" and "delegate_task" not in joined:
-            return "المدير التقني يجب أن يُسند مهمة تنفيذ أو تحقق قبل الإغلاق."
-        if employee_id == "developer" and "write_file" not in joined:
-            return "المطور يجب أن يكتب ملفاً فعلياً عبر write_file قبل الإغلاق."
-        if employee_id == "qa-engineer" and not any(
+        if employee.id in {"ceo-assistant", "cto"}:
+            if "delegate_task" not in joined:
+                return "هذا الدور القيادي يجب أن يُحيل مهمة واحدة على الأقل قبل الإغلاق."
+            return ""
+        if employee.id == "developer":
+            if "write_file" not in joined:
+                return "المطور يجب أن يكتب ملفاً فعلياً عبر write_file قبل الإغلاق."
+            return ""
+        if employee.id == "qa-engineer":
+            if not any(key in joined for key in ("run_tests", "http_check", "read_file")):
+                return "مهندس الجودة يجب أن ينفّذ فحصاً فعلياً قبل الإغلاق."
+            return ""
+
+        has_write = "write_file" in allowed
+        has_test = "run_tests" in allowed
+        executed_any = any(
+            f"{tool}:" in joined for tool in (allowed - {"finish_task", "delegate_task"})
+        )
+        if has_write and "write_file" not in joined and "run_tests" not in joined:
+            return "دورك يسمح بكتابة الملفات؛ نفّذ write_file أو run_tests قبل الإغلاق."
+        if has_test and not has_write and not any(
             key in joined for key in ("run_tests", "http_check", "read_file")
         ):
-            return "مهندس الجودة يجب أن ينفّذ فحصاً فعلياً قبل الإغلاق."
+            return "دورك يسمح بالفحص؛ نفّذ run_tests أو http_check أو read_file قبل الإغلاق."
+        if "delegate_task" in allowed and not (has_write or has_test) and "delegate_task" not in joined:
+            return "كقائد فريق يجب أن تُحيل مهمة واحدة على الأقل قبل الإغلاق."
+        if not executed_any and "delegate_task" not in joined:
+            return "لم تنفّذ أي أداة فعلية بعد. نفّذ خطوة حقيقية ثم أنهِ المهمة."
         return ""
 
     # -------------------------------------------------------------------- tools
@@ -469,14 +590,17 @@ class AgentRunner:
         args: dict[str, Any],
         tool_results: list[str],
     ) -> ToolOutcome:
-        allowed = ALLOWED_TOOLS.get(employee.id, set())
+        requested = tool
+        tool = normalize_tool_name(tool)
+        with SessionLocal() as db:
+            allowed = tools_for_employee(db, employee)
         if tool not in allowed:
             text = (
-                f"الأداة {tool} غير مسموحة لدور {employee.id}. "
+                f"الأداة {requested} غير مسموحة لدور {employee.id}. "
                 f"المسموح: {', '.join(sorted(allowed))}. استخدم أداة مسموحة أو أنهِ المهمة."
             )
             await self._log_tool(
-                employee_id=employee.id, task_id=task.id, tool=tool, args=args, result=text, status="blocked"
+                employee_id=employee.id, task_id=task.id, tool=requested, args=args, result=text, status="blocked"
             )
             await self.company.publish(
                 event(
@@ -484,7 +608,7 @@ class AgentRunner:
                     employee_id=employee.id,
                     task_id=task.id,
                     message=text,
-                    data={"tool": tool, "reason": "role_policy"},
+                    data={"tool": requested, "reason": "role_policy"},
                 )
             )
             return ToolOutcome(text=text)
@@ -510,10 +634,37 @@ class AgentRunner:
             )
         )
 
+        text, status, approval_id = await self._apply_tool(task, employee, tool, args)
+        await self._log_tool(
+            employee_id=employee.id,
+            task_id=task.id,
+            tool=tool,
+            args=args,
+            result=text,
+            status=status,
+            requires_approval=approval_id is not None,
+        )
+        await self.company.publish(
+            event(
+                "agent.tool_executed",
+                employee_id=employee.id,
+                task_id=task.id,
+                message=f"نتيجة الأداة {tool}: {status}",
+                data={"tool": tool, "status": status, "preview": text[:600]},
+            )
+        )
+        await asyncio.sleep(0.5)
+        if approval_id:
+            raise ApprovalPending(approval_id, str(args.get("action") or ""))
+        return ToolOutcome(text=text)
+
+    async def _apply_tool(
+        self, task: Task, employee: Employee, tool: str, args: dict[str, Any]
+    ) -> tuple[str, str, str | None]:
+        """Run one concrete tool. Returns (text, status, approval_task_id)."""
         text = ""
         status = "ok"
-        requires_approval = False
-
+        approval_id: str | None = None
         try:
             if tool == "write_file":
                 result = workspace.write_file(str(args.get("path") or ""), str(args.get("content") or ""))
@@ -540,47 +691,14 @@ class AgentRunner:
             elif tool == "send_message":
                 text = await self._send_message(task, employee, args)
             elif tool == "request_approval":
-                text = await self._request_approval(task, employee, args)
-                requires_approval = True
+                text, approval_id = await self._request_approval(task, employee, args)
             else:
                 text = f"أداة غير معروفة: {tool}. الأدوات المسموحة فقط هي المذكورة في التعليمات."
                 status = "error"
-
-            await self._log_tool(
-                employee_id=employee.id,
-                task_id=task.id,
-                tool=tool,
-                args=args,
-                result=text,
-                status=status,
-                requires_approval=requires_approval,
-            )
-            await self.company.publish(
-                event(
-                    "agent.tool_executed",
-                    employee_id=employee.id,
-                    task_id=task.id,
-                    message=f"نتيجة الأداة {tool}: {status}",
-                    data={"tool": tool, "status": status, "preview": text[:600]},
-                )
-            )
-            await asyncio.sleep(0.5)
-            return ToolOutcome(text=text)
         except (workspace.ToolError, ValueError) as exc:
             text = f"فشل الأداة: {exc}"
-            await self._log_tool(
-                employee_id=employee.id, task_id=task.id, tool=tool, args=args, result=text, status="error"
-            )
-            await self.company.publish(
-                event(
-                    "agent.tool_executed",
-                    employee_id=employee.id,
-                    task_id=task.id,
-                    message=text,
-                    data={"tool": tool, "status": "error"},
-                )
-            )
-            return ToolOutcome(text=text)
+            status = "error"
+        return text, status, approval_id
 
     @staticmethod
     def _safe_args_preview(args: dict[str, Any]) -> dict[str, Any]:
@@ -591,11 +709,31 @@ class AgentRunner:
         return preview
 
     async def _delegate(self, task: Task, employee: Employee, args: dict[str, Any]) -> str:
-        assignee = str(args.get("assignee") or "").strip()
-        if assignee not in VALID_EMPLOYEES:
-            return f"زميل غير معروف: {assignee}. المتاح: {', '.join(sorted(VALID_EMPLOYEES))}"
-        if assignee == employee.id:
+        raw = str(args.get("assignee") or "").strip()
+        if not raw:
+            return "delegate_task يتطلب تحديد الزميل (assignee)."
+        with SessionLocal() as db:
+            assignee = resolve_assignee(db, raw)
+            candidates = ", ".join(
+                f"{item.name} [{item.id}]"
+                for item in db.query(Employee)
+                .filter(Employee.archived.is_(False))
+                .order_by(Employee.created_at)
+                .limit(12)
+                .all()
+            )
+        if assignee is None:
+            return f"زميل غير معروف: {raw}. المتاح: {candidates or 'لا أحد'}"
+        if assignee.id == employee.id:
             return "لا يمكن إحالة المهمة إلى النفس."
+        depth = 0
+        cursor: Task | None = task
+        while cursor and cursor.parent_task_id and depth < 8:
+            depth += 1
+            with SessionLocal() as db:
+                cursor = db.get(Task, cursor.parent_task_id)
+        if depth >= 5:
+            return "سلسلة الإحالة عميقة جداً. نفّذ العمل مباشرة أو أنهِ المهمة."
         title = str(args.get("title") or "").strip()[:240]
         if not title:
             return "delegate_task يتطلب عنواناً."
@@ -605,7 +743,7 @@ class AgentRunner:
             title=title,
             description=description,
             acceptance=acceptance,
-            assigned_to=assignee,
+            assigned_to=assignee.id,
             created_by=employee.id,
             parent_task_id=task.id,
             priority=2,
@@ -614,7 +752,7 @@ class AgentRunner:
             db.add(
                 Message(
                     sender_id=employee.id,
-                    recipient_id=assignee,
+                    recipient_id=assignee.id,
                     task_id=child.id,
                     content=f"مهمة جديدة: {title}\n{description[:800]}",
                 )
@@ -623,9 +761,9 @@ class AgentRunner:
         await self.company.publish(
             event(
                 "agent.task_assigned",
-                employee_id=assignee,
+                employee_id=assignee.id,
                 task_id=child.id,
-                message=f"{employee.name} أحال مهمة إلى {assignee}: {title}",
+                message=f"{employee.name} أحال مهمة إلى {assignee.name}: {title}",
                 data={"title": title, "from": employee.id, "parent_task_id": task.id, "animation": "walking"},
             )
         )
@@ -634,26 +772,30 @@ class AgentRunner:
                 "agent.message_sent",
                 employee_id=employee.id,
                 task_id=task.id,
-                message=f"تمت إحالة «{title}» إلى {assignee}",
-                data={"to": assignee, "task_id": child.id},
+                message=f"تمت إحالة «{title}» إلى {assignee.name}",
+                data={"to": assignee.id, "task_id": child.id},
             )
         )
         await asyncio.sleep(0.9)
         self.company.enqueue(child.id)
-        return f"تم إنشاء المهمة {child.id} وإسنادها إلى {assignee}. سيبدأ تنفيذها في قائمة الانتظار."
+        return f"تم إنشاء المهمة {child.id} وإسنادها إلى {assignee.name} ({assignee.id}). سيبدأ تنفيذها في قائمة الانتظار."
 
     async def _send_message(self, task: Task, employee: Employee, args: dict[str, Any]) -> str:
-        recipient = str(args.get("to") or "").strip()
+        raw = str(args.get("to") or "").strip()
         content = str(args.get("content") or "").strip()
-        if recipient not in VALID_EMPLOYEES:
-            return f"مستلم غير معروف: {recipient}"
         if not content:
             return "send_message يتطلب content"
+        with SessionLocal() as db:
+            recipient = resolve_assignee(db, raw)
+        if recipient is None:
+            return f"مستلم غير معروف: {raw}"
+        if recipient.id == employee.id:
+            return "لا يمكن إرسال رسالة إلى النفس."
         with SessionLocal() as db:
             db.add(
                 Message(
                     sender_id=employee.id,
-                    recipient_id=recipient,
+                    recipient_id=recipient.id,
                     task_id=task.id,
                     content=content[:4000],
                 )
@@ -665,16 +807,22 @@ class AgentRunner:
                 employee_id=employee.id,
                 task_id=task.id,
                 message=content[:500],
-                data={"to": recipient, "animation": "talking"},
+                data={"to": recipient.id, "animation": "talking"},
             )
         )
-        return f"تم إرسال الرسالة إلى {recipient}."
+        return f"تم إرسال الرسالة إلى {recipient.name} ({recipient.id})."
 
-    async def _request_approval(self, task: Task, employee: Employee, args: dict[str, Any]) -> str:
+    async def _request_approval(
+        self, task: Task, employee: Employee, args: dict[str, Any]
+    ) -> tuple[str, str]:
         action = str(args.get("action") or "").strip()
         reason = str(args.get("reason") or "").strip()
         if not action:
-            return "request_approval يتطلب وصف العملية"
+            action = "عملية حساسة غير محددة"
+        pending_tool = normalize_tool_name(str(args.get("tool") or ""))
+        pending_args = args.get("args") if isinstance(args.get("args"), dict) else {}
+        if pending_tool in {"request_approval", "finish_task"}:
+            pending_tool = ""
         approval = self.company.create_task(
             title=f"موافقة مطلوبة: {action[:180]}",
             description=reason or "طلب موافقة على عملية حساسة",
@@ -684,16 +832,194 @@ class AgentRunner:
             status="awaiting_approval",
             priority=1,
         )
+        if pending_tool:
+            with SessionLocal() as db:
+                row = db.get(Task, approval.id)
+                if row:
+                    row.pending_action = dump_pending_action(pending_tool, pending_args)
+                    db.commit()
         await self.company.publish(
             event(
                 "agent.approval_requested",
                 employee_id=employee.id,
                 task_id=approval.id,
                 message=f"طلب موافقة: {action[:200]}",
-                data={"action": action, "reason": reason, "approval_task_id": approval.id},
+                data={
+                    "action": action,
+                    "reason": reason,
+                    "approval_task_id": approval.id,
+                    "tool": pending_tool or None,
+                },
             )
         )
-        return f"تم إنشاء طلب الموافقة {approval.id}. لا يمكن المتابعة قبل موافقة المدير التنفيذي."
+        suffix = (
+            f" سيُنفَّذ الإجراء «{pending_tool}» تلقائياً بعد موافقة المدير التنفيذي."
+            if pending_tool
+            else " لن يُنفَّذ أي إجراء تلقائي بعد الموافقة لأن الأداة غير محددة."
+        )
+        return f"تم إنشاء طلب الموافقة {approval.id}. توقفت المهمة مؤقتاً حتى قرار المدير التنفيذي.{suffix}", approval.id
+
+    async def _pause_for_approval(
+        self, task: Task, employee: Employee, exc: ApprovalPending
+    ) -> None:
+        with SessionLocal() as db:
+            db_task = db.get(Task, task.id)
+            if db_task:
+                db_task.status = "awaiting_approval"
+                db_task.result = json.dumps(
+                    {
+                        "summary": f"بانتظار موافقة المدير التنفيذي على: {exc.action}",
+                        "approval_task_id": exc.approval_task_id,
+                    },
+                    ensure_ascii=False,
+                )
+                db_task.completed_at = None
+            db_emp = db.get(Employee, employee.id)
+            if db_emp:
+                db_emp.status = "idle"
+                db_emp.animation_state = "idle"
+                db_emp.current_task_id = None
+            db.commit()
+        await self.company.publish(
+            event(
+                "agent.approval_pending",
+                employee_id=employee.id,
+                task_id=task.id,
+                message=f"توقفت المهمة بانتظار الموافقة: {exc.action[:180]}",
+                data={"approval_task_id": exc.approval_task_id, "animation": "idle"},
+            )
+        )
+
+    async def resolve_approval(self, approval_task_id: str, approve: bool, note: str = "") -> dict[str, Any]:
+        """Apply the CEO decision. On approval, the stored action is executed now."""
+        with SessionLocal() as db:
+            approval = db.get(Task, approval_task_id)
+            if not approval:
+                raise ValueError("طلب الموافقة غير موجود")
+            if approval.status != "awaiting_approval":
+                raise ValueError("طلب الموافقة ليس بانتظار قرار")
+            parent = db.get(Task, approval.parent_task_id) if approval.parent_task_id else None
+            employee = db.get(Employee, approval.assigned_to) if approval.assigned_to else None
+            pending = parse_pending_action(approval.pending_action)
+        if not approve:
+            with SessionLocal() as db:
+                row = db.get(Task, approval_task_id)
+                row.status = "failed"
+                row.error = "رفض المدير التنفيذي: " + (note or "بدون ملاحظات")
+                row.completed_at = utcnow()
+                if parent:
+                    db_parent = db.get(Task, parent.id)
+                    if db_parent:
+                        db_parent.status = "failed"
+                        db_parent.error = "رُفض طلب الموافقة: " + (note or "بدون ملاحظات")
+                        db_parent.completed_at = utcnow()
+                db.commit()
+            if employee:
+                await self.company.set_state(employee.id, status="idle", animation="idle")
+            await self.company.publish(
+                event(
+                    "agent.approval_rejected",
+                    employee_id=approval.assigned_to,
+                    task_id=approval_task_id,
+                    message="رفض المدير التنفيذي العملية",
+                    data={"note": note},
+                )
+            )
+            return {"ok": True, "approved": False, "executed": False}
+
+        tool = normalize_tool_name(str(pending.get("tool") or ""))
+        pending_args = pending.get("args") if isinstance(pending.get("args"), dict) else {}
+        executed = False
+        text = note or "تمت الموافقة دون إجراء تنفيذي محدد."
+        status = "ok"
+        if tool and employee is not None:
+            text, status, _again = await self._apply_tool(approval, employee, tool, pending_args)
+            executed = status == "ok"
+            await self._log_tool(
+                employee_id=employee.id,
+                task_id=approval.id,
+                tool=tool,
+                args=pending_args,
+                result=text,
+                status=status,
+                requires_approval=True,
+                approved=True,
+            )
+            await self.company.publish(
+                event(
+                    "agent.tool_executed",
+                    employee_id=employee.id,
+                    task_id=approval.id,
+                    message=f"نُفّذ الإجراء المعتمد: {tool}",
+                    data={"tool": tool, "status": status, "approved": True, "preview": text[:600]},
+                )
+            )
+        with SessionLocal() as db:
+            row = db.get(Task, approval_task_id)
+            row.status = "completed" if status == "ok" else "failed"
+            row.result = json.dumps(
+                {
+                    "summary": f"تمت الموافقة على: {approval.title}",
+                    "verification": text[:2000],
+                    "tool": tool or None,
+                    "executed": executed,
+                },
+                ensure_ascii=False,
+            )
+            row.error = "" if status == "ok" else text[:2000]
+            row.completed_at = utcnow()
+            if parent:
+                db_parent = db.get(Task, parent.id)
+                if db_parent:
+                    db_parent.status = "queued"
+                    db_parent.error = ""
+                    db_parent.completed_at = None
+                    db_parent.steps = 0
+            db.commit()
+        if employee:
+            await self.company.set_state(employee.id, status="idle", animation="idle")
+        await self.company.publish(
+            event(
+                "agent.approval_granted",
+                employee_id=approval.assigned_to,
+                task_id=approval_task_id,
+                message="وافق المدير التنفيذي على العملية" + (" ونُفّذت" if executed else ""),
+                data={"note": note, "executed": executed, "tool": tool or None},
+            )
+        )
+        if parent:
+            self.company.enqueue(parent.id)
+        return {"ok": True, "approved": True, "executed": executed, "result": text[:1200]}
+
+    async def cancel(self, task_id: str) -> bool:
+        job = self._tasks.get(task_id)
+        if job and not job.done():
+            job.cancel()
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if not task:
+                return False
+            if task.status not in {"queued", "running", "awaiting_approval"}:
+                return False
+            task.status = "cancelled"
+            task.error = "أُلغيت المهمة بقرار المدير التنفيذي"
+            task.completed_at = utcnow()
+            employee = db.get(Employee, task.assigned_to) if task.assigned_to else None
+            if employee and employee.current_task_id == task_id:
+                employee.current_task_id = None
+                employee.status = "idle"
+                employee.animation_state = "idle"
+            db.commit()
+            employee_id = task.assigned_to
+        await self.company.publish(
+            event(
+                "agent.task_cancelled",
+                employee_id=employee_id,
+                task_id=task_id,
+                message="أُلغيت المهمة",
+            )
+        )
+        return True
 
     # ------------------------------------------------------------------ terminal
     async def _complete(self, task: Task, employee: Employee, final: dict[str, Any]) -> None:

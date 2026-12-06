@@ -11,6 +11,7 @@ interface ManagedAvatar {
   mode: AvatarMode;
   destination: string;
   target: THREE.Vector3;
+  targetFacing: number;
   path: THREE.Vector3[];
   pathIndex: number;
   initialized: boolean;
@@ -18,8 +19,16 @@ interface ManagedAvatar {
   transient: { mode: AvatarMode; until: number } | null;
 }
 
-const EMPLOYEE_ORDER = ["ceo-assistant", "cto", "developer", "qa-engineer"];
 const AVATAR_KEYS = new Set(["businesswoman", "businessman", "man", "woman"]);
+
+function hashIndex(value: string, length: number): number {
+  if (length <= 0) return 0;
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+  }
+  return hash % length;
+}
 
 function seatForEmployee(refs: OfficeRefs, employee: Employee): SeatAnchor {
   const known = refs.seats[employee.id];
@@ -86,7 +95,6 @@ export class AvatarManager {
 
   applySnapshot(snapshot: Snapshot): void {
     if (!this.ready) return;
-    const meetingId = snapshot.meetings[0]?.id ?? null;
     for (const employee of snapshot.employees) {
       const home = seatForEmployee(this.refs, employee);
       let managed = this.managed.get(employee.id);
@@ -109,6 +117,7 @@ export class AvatarManager {
           mode: "idleSit",
           destination: "home",
           target: home.position.clone(),
+          targetFacing: home.facing,
           path: [],
           pathIndex: 0,
           initialized: false,
@@ -122,34 +131,46 @@ export class AvatarManager {
         employee.status === "break" ||
         employee.animation_state === "coffee" ||
         employee.location === "coffee";
-      const meetingState = employee.status === "meeting" || employee.animation_state === "meeting";
+      const meetingState =
+        employee.status === "meeting" ||
+        employee.animation_state === "meeting" ||
+        employee.location === "meeting";
+      const activeMeeting =
+        snapshot.meetings.find((meeting) => meeting.participants.includes(employee.id)) ??
+        snapshot.meetings[0];
+      const meetingParticipants = activeMeeting?.participants ?? [];
       let destinationKey = "home";
       let target = home.position.clone();
       let facing = home.facing;
       if (!employee.online) {
         destinationKey = "offline";
-      } else if (meetingState && meetingId) {
-        const index = Math.max(0, EMPLOYEE_ORDER.indexOf(employee.id));
-        const seat = this.refs.meetingSeats[index] ?? this.refs.meetingSeats[0];
+      } else if (meetingState && activeMeeting) {
+        const seats = this.refs.meetingSeats;
+        const participantIndex = meetingParticipants.indexOf(employee.id);
+        const index =
+          participantIndex >= 0
+            ? participantIndex % seats.length
+            : hashIndex(employee.id, seats.length);
+        const seat = seats[index] ?? seats[0];
         destinationKey = "meeting";
         target = seat.position.clone();
         facing = seat.facing;
       } else if (breakState) {
-        const employeeIndex = Math.max(0, EMPLOYEE_ORDER.indexOf(employee.id));
-        const coffeeSpot = this.refs.coffeeSpots[employeeIndex % this.refs.coffeeSpots.length] ?? this.refs.coffeeSpots[0];
+        const spots = this.refs.coffeeSpots;
+        const coffeeSpot = spots[hashIndex(employee.id, spots.length)] ?? spots[0];
         destinationKey = "coffee";
         target = coffeeSpot.position.clone();
         facing = coffeeSpot.facing;
       }
 
       const destinationChanged =
-        managed.destination !== destinationKey ||
-        (destinationKey === "meeting" && managed.target.distanceTo(target) > 0.05);
+        managed.destination !== destinationKey || managed.target.distanceTo(target) > 0.05;
 
       if (destinationChanged) {
         const from = managed.avatar.container.position;
         managed.destination = destinationKey;
         managed.target.copy(target);
+        managed.targetFacing = facing;
         managed.path = this.buildPath(from, target, destinationKey);
         managed.pathIndex = 0;
         if (managed.initialized) {
@@ -164,7 +185,7 @@ export class AvatarManager {
         managed.avatar.setMode(desiredMode(employee));
       }
 
-      managed.avatar.setVisible(employee.online || employee.status === "waiting");
+      managed.avatar.setVisible(true);
       if (this.selected === employee.id) managed.avatar.setSelected(true);
     }
   }
@@ -238,15 +259,7 @@ export class AvatarManager {
   }
 
   private destinationFacing(managed: ManagedAvatar): number {
-    if (managed.destination === "coffee") {
-      const employeeIndex = Math.max(0, EMPLOYEE_ORDER.indexOf(managed.employee?.id ?? ""));
-      return (this.refs.coffeeSpots[employeeIndex % this.refs.coffeeSpots.length] ?? this.refs.coffeeSpots[0]).facing;
-    }
-    if (managed.destination === "meeting") {
-      const index = Math.max(0, EMPLOYEE_ORDER.indexOf(managed.employee?.id ?? ""));
-      return this.refs.meetingSeats[index]?.facing ?? 0;
-    }
-    return managed.home.facing;
+    return managed.targetFacing;
   }
 
   getHeadPosition(id: string, target: THREE.Vector3): THREE.Vector3 | null {

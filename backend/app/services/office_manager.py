@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,17 +20,20 @@ class OfficePosition:
 
 
 class OfficeManager:
+    # Positions verified against the 3D floor plan: every desk sits on free
+    # floor, away from the seeded workstations, the CEO office, the meeting
+    # room, the lounge and the coffee niche.
     DEFAULT_POSITIONS = (
-        OfficePosition("desk_analytics_01", "analytics", -3.8, 0.0, -2.84),
-        OfficePosition("desk_analytics_02", "analytics", 2.75, 0.0, -3.39),
-        OfficePosition("desk_engineering_01", "engineering", -3.8, 0.0, 3.59),
-        OfficePosition("desk_engineering_02", "engineering", 2.75, 0.0, 3.69),
-        OfficePosition("desk_expansion_01", "expansion", -1.2, 0.0, 0.4),
-        OfficePosition("desk_expansion_02", "expansion", 1.2, 0.0, 0.4),
-        OfficePosition("desk_expansion_03", "expansion", -6.2, 0.0, 0.8),
-        OfficePosition("desk_expansion_04", "expansion", 6.2, 0.0, 0.8),
-        OfficePosition("desk_private_01", "private", -6.2, 0.0, 3.8),
-        OfficePosition("desk_private_02", "private", 6.2, 0.0, 3.8),
+        OfficePosition("desk_west_01", "analytics", -11.6, 0.0, -6.6, math.pi),
+        OfficePosition("desk_west_02", "analytics", -11.6, 0.0, -2.2, math.pi),
+        OfficePosition("desk_west_03", "analytics", -11.6, 0.0, 2.2, math.pi),
+        OfficePosition("desk_east_01", "engineering", 11.3, 0.0, -2.6, math.pi),
+        OfficePosition("desk_east_02", "engineering", 7.0, 0.0, -2.6, math.pi),
+        OfficePosition("desk_front_01", "expansion", -6.6, 0.0, 6.3, 0.0),
+        OfficePosition("desk_front_02", "expansion", 0.2, 0.0, 6.6, 0.0),
+        OfficePosition("desk_front_03", "expansion", 4.4, 0.0, 6.4, 0.0),
+        OfficePosition("desk_private_01", "private", -10.8, 0.0, 6.2, 0.0),
+        OfficePosition("desk_private_02", "private", 9.2, 0.0, 6.4, 0.0),
     )
 
     def __init__(self, _workspace_root: Path | None = None, capacity: int | None = None):

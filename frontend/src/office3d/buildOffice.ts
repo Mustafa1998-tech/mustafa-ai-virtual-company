@@ -697,10 +697,12 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
   };
 
   const meetingSeats: SeatAnchor[] = [
-    { position: new THREE.Vector3(8.0, 0, -6.0), facing: Math.PI },
-    { position: new THREE.Vector3(8.0, 0, -8.0), facing: 0 },
-    { position: new THREE.Vector3(9.5, 0, -6.0), facing: Math.PI },
-    { position: new THREE.Vector3(9.5, 0, -8.0), facing: 0 },
+    { position: new THREE.Vector3(7.85, 0, -6.0), facing: Math.PI },
+    { position: new THREE.Vector3(9.2, 0, -6.0), facing: Math.PI },
+    { position: new THREE.Vector3(10.55, 0, -6.0), facing: Math.PI },
+    { position: new THREE.Vector3(7.85, 0, -8.0), facing: 0 },
+    { position: new THREE.Vector3(9.2, 0, -8.0), facing: 0 },
+    { position: new THREE.Vector3(10.55, 0, -8.0), facing: 0 },
   ];
 
   const focusPoints: Record<string, THREE.Vector3> = {

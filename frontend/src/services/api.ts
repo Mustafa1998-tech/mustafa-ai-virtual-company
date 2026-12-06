@@ -1,3 +1,21 @@
+import type {
+  Artifact,
+  AuditResponse,
+  BackupInfo,
+  CompanySettings,
+  Employee,
+  EmployeeDetail,
+  Meeting,
+  OllamaModel,
+  PendingAction,
+  ReportData,
+  SettingsResponse,
+  Skill,
+  Snapshot,
+  Task,
+  ToolInfo,
+} from "../types";
+
 const BASE = "";
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -19,53 +37,163 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+function query(params: Record<string, string | number | boolean | null | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null || value === undefined || value === "") continue;
+    search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
 export const api = {
-  state: () => request<import("../types").Snapshot>("/api/state"),
+  state: () => request<Snapshot>("/api/state"),
   health: () => request<Record<string, unknown>>("/api/health"),
-  employee: (id: string) => request<import("../types").EmployeeDetail>(`/api/employees/${id}`),
-  archiveEmployee: (id: string) => request<{ ok: boolean }>(`/api/employees/${id}/archive`, { method: "POST" }),
+  employees: (includeArchived = false) =>
+    request<Employee[]>(`/api/employees${query({ include_archived: includeArchived })}`),
+  employee: (id: string) => request<EmployeeDetail>(`/api/employees/${encodeURIComponent(id)}`),
+  updateEmployee: (id: string, payload: Record<string, unknown>) =>
+    request<Employee>(`/api/employees/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  archiveEmployee: (id: string) =>
+    request<{ ok: boolean }>(`/api/employees/${encodeURIComponent(id)}/archive`, { method: "POST" }),
+  restoreEmployee: (id: string) =>
+    request<Employee>(`/api/employees/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  permissions: (id: string) =>
+    request<Array<{ tool_name: string; permission_level: string }>>(
+      `/api/employees/${encodeURIComponent(id)}/permissions`,
+    ),
+  setPermissions: (id: string, tools: string[]) =>
+    request<{ ok: boolean; tools: string[]; ignored: string[] }>(
+      `/api/employees/${encodeURIComponent(id)}/permissions`,
+      { method: "PUT", body: JSON.stringify({ tools }) },
+    ),
+  attachSkill: (id: string, skillId: string) =>
+    request<{ ok: boolean }>(`/api/employees/${encodeURIComponent(id)}/skills`, {
+      method: "POST",
+      body: JSON.stringify({ skill_id: skillId }),
+    }),
+  detachSkill: (id: string, skillId: string) =>
+    request<{ ok: boolean }>(
+      `/api/employees/${encodeURIComponent(id)}/skills/${encodeURIComponent(skillId)}`,
+      { method: "DELETE" },
+    ),
   sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string }) =>
-    request<{ id: string; task_id: string }>("/api/messages", { method: "POST", body: JSON.stringify(payload) }),
-  models: () =>
-    request<{ ollama: Record<string, unknown>; models: import("../types").OllamaModel[] }>("/api/models"),
-  createMission: (payload: { title: string; description: string; acceptance: string }) =>
-    request<import("../types").Task>("/api/tasks", {
+    request<{ id: string; task_id: string }>("/api/messages", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  models: () => request<{ ollama: Record<string, unknown>; models: OllamaModel[] }>("/api/models"),
+  tools: () => request<ToolInfo[]>("/api/tools"),
+  createMission: (payload: { title: string; description: string; acceptance: string }) =>
+    request<Task>("/api/tasks", { method: "POST", body: JSON.stringify(payload) }),
+  tasks: (params: Record<string, string | number | null | undefined> = {}) =>
+    request<Task[]>(`/api/tasks${query(params)}`),
+  task: (id: string) => request<Record<string, unknown>>(`/api/tasks/${encodeURIComponent(id)}`),
+  updateTask: (id: string, payload: Record<string, unknown>) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  cancelTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  retryTask: (id: string) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  reassignTask: (id: string, assignee: string, note = "") =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}/reassign`, {
+      method: "POST",
+      body: JSON.stringify({ assignee, note }),
+    }),
+  deleteTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  approvals: () =>
+    request<Array<Task & { pending_action: PendingAction; employee: string | null }>>(
+      "/api/approvals",
+    ),
+  approve: (id: string, note = "") =>
+    request<{ ok: boolean; approved: boolean; executed: boolean }>(
+      `/api/tasks/${encodeURIComponent(id)}/approve`,
+      { method: "POST", body: JSON.stringify({ note }) },
+    ),
+  reject: (id: string, note = "") =>
+    request<{ ok: boolean; approved: boolean }>(`/api/tasks/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  artifactUrl: (taskId: string, path: string) =>
+    `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${path.split("/").map(encodeURIComponent).join("/")}`,
   setModel: (id: string, model: string) =>
-    request<import("../types").Employee>(`/api/employees/${id}/model`, {
+    request<Employee>(`/api/employees/${encodeURIComponent(id)}/model`, {
       method: "PATCH",
       body: JSON.stringify({ model }),
     }),
   setBreak: (id: string, onBreak: boolean) =>
-    request<{ ok: boolean }>(`/api/employees/${id}/break`, {
+    request<{ ok: boolean }>(`/api/employees/${encodeURIComponent(id)}/break`, {
       method: "POST",
       body: JSON.stringify({ on_break: onBreak }),
     }),
   pause: () => request<{ ok: boolean }>("/api/control/pause", { method: "POST" }),
   resume: () => request<{ ok: boolean }>("/api/control/resume", { method: "POST" }),
   stop: () => request<{ ok: boolean }>("/api/control/stop", { method: "POST" }),
-  startMeeting: (payload: { title: string; participants: string[] }) =>
-    request<{ id: string; title: string; participants: string[] }>("/api/meetings", {
+  meetings: (activeOnly = false) =>
+    request<Meeting[]>(`/api/meetings${query({ active_only: activeOnly })}`),
+  startMeeting: (payload: { title: string; agenda: string; participants: string[] }) =>
+    request<Meeting>("/api/meetings", { method: "POST", body: JSON.stringify(payload) }),
+  endMeeting: (
+    id: string,
+    payload: {
+      minutes: string;
+      action_items: Array<{ title: string; assignee: string; description?: string; acceptance?: string }>;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      meeting_id: string;
+      minutes: string;
+      action_items: Array<{ task_id: string; assignee: string; title: string }>;
+      skipped_assignees: string[];
+    }>(`/api/meetings/${encodeURIComponent(id)}/end`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  endMeeting: (id: string) => request<{ ok: boolean }>(`/api/meetings/${id}/end`, { method: "POST" }),
-  reports: () => request<import("../types").ReportData>("/api/reports"),
-  task: (id: string) => request<Record<string, unknown>>(`/api/tasks/${id}`),
-  approve: (id: string, note = "") =>
-    request<import("../types").Task>(`/api/tasks/${id}/approve`, {
-      method: "POST",
-      body: JSON.stringify({ note }),
+  reports: (params: { start?: string; end?: string; employee_id?: string } = {}) =>
+    request<ReportData>(`/api/reports${query(params)}`),
+  reportsCsvUrl: (params: { start?: string; end?: string; employee_id?: string } = {}) =>
+    `/api/reports.csv${query(params)}`,
+  artifactsUrl: (taskId: string, name: string) =>
+    `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(name)}`,
+  audit: (params: Record<string, string | number | null | undefined> = {}) =>
+    request<AuditResponse>(`/api/audit${query(params)}`),
+  auditCsvUrl: (params: Record<string, string | number | null | undefined> = {}) =>
+    `/api/audit.csv${query(params)}`,
+  settings: () => request<SettingsResponse>("/api/settings"),
+  updateSettings: (values: Partial<CompanySettings>) =>
+    request<{ ok: boolean; values: CompanySettings }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ values }),
     }),
-  reject: (id: string, note = "") =>
-    request<import("../types").Task>(`/api/tasks/${id}/reject`, {
-      method: "POST",
-      body: JSON.stringify({ note }),
-    }),
+  backups: () => request<BackupInfo[]>("/api/backups"),
+  createBackup: () =>
+    request<{ ok: boolean; name: string; size: number }>("/api/backups", { method: "POST" }),
+  backupUrl: (name: string) => `/api/backups/${encodeURIComponent(name)}`,
   activity: () => request<import("../types").Activity[]>("/api/activity?limit=80"),
-  hireEmployee: (payload: unknown) => request<import("../types").Employee>("/api/employees", { method: "POST", body: JSON.stringify(payload) }),
-  skills: () => request<Array<{ id: string; name: string; description: string; version: string; category: string }>>("/api/skills"),
+  hireEmployee: (payload: unknown) =>
+    request<Employee>("/api/employees", { method: "POST", body: JSON.stringify(payload) }),
+  skills: (includeArchived = true) =>
+    request<Skill[]>(`/api/skills${query({ include_archived: includeArchived })}`),
+  createSkill: (payload: {
+    name: string;
+    description?: string;
+    version?: string;
+    category?: string;
+    content: string;
+  }) => request<Skill>("/api/skills", { method: "POST", body: JSON.stringify(payload) }),
+  deleteSkill: (id: string) =>
+    request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" }),
   workstations: () => request<Array<Record<string, unknown>>>("/api/office/workstations"),
 };
+
+export type { Artifact };

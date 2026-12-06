@@ -41,17 +41,34 @@ def ensure_schema() -> None:
     Base.metadata.create_all(bind=engine)
     if not DATABASE_URL.startswith("sqlite"):
         return
-    columns = {
-        "department": "VARCHAR(120) NOT NULL DEFAULT ''",
-        "description": "TEXT NOT NULL DEFAULT ''",
-        "workspace_path": "VARCHAR(300) NOT NULL DEFAULT ''",
-        "provisioning_status": "VARCHAR(32) NOT NULL DEFAULT 'seeded'",
-        "archived": "BOOLEAN NOT NULL DEFAULT 0",
-        "is_manager": "BOOLEAN NOT NULL DEFAULT 0",
-        "office_type": "VARCHAR(24) NOT NULL DEFAULT 'shared'",
+
+    migrations: dict[str, dict[str, str]] = {
+        "employees": {
+            "department": "VARCHAR(120) NOT NULL DEFAULT ''",
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "workspace_path": "VARCHAR(300) NOT NULL DEFAULT ''",
+            "provisioning_status": "VARCHAR(32) NOT NULL DEFAULT 'seeded'",
+            "archived": "BOOLEAN NOT NULL DEFAULT 0",
+            "is_manager": "BOOLEAN NOT NULL DEFAULT 0",
+            "office_type": "VARCHAR(24) NOT NULL DEFAULT 'shared'",
+        },
+        "tasks": {
+            "pending_action": "TEXT NOT NULL DEFAULT ''",
+        },
+        "meetings": {
+            "agenda": "TEXT NOT NULL DEFAULT ''",
+            "minutes": "TEXT NOT NULL DEFAULT ''",
+        },
     }
-    existing = {column["name"] for column in inspect(engine).get_columns("employees")}
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
     with engine.begin() as connection:
-        for name, definition in columns.items():
-            if name not in existing:
-                connection.execute(text(f'ALTER TABLE employees ADD COLUMN "{name}" {definition}'))
+        for table, columns in migrations.items():
+            if table not in existing_tables:
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for name, definition in columns.items():
+                if name not in existing:
+                    connection.execute(
+                        text(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {definition}')
+                    )
