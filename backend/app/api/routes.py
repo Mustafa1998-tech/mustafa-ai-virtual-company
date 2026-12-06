@@ -32,6 +32,7 @@ from app.database.models import (
     Meeting,
     Message,
     ProvisioningLog,
+    ShiftSchedule,
     Skill,
     Task,
     ToolExecution,
@@ -56,6 +57,7 @@ from app.models.schemas import (
     TaskDecision,
     TaskReassign,
     TaskUpdate,
+    ShiftUpdate,
 )
 from app.services.company import company
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
@@ -102,6 +104,62 @@ async def clock_out(employee_id: str) -> dict[str, Any]:
         employee.animation_state = "offline"
         db.commit()
         return {"id": record.id, "employee_id": employee_id, "status": "off_duty", "clock_out": company._iso(record.clock_out)}
+
+
+def _shift_payload(schedule: ShiftSchedule, employee: Employee | None = None) -> dict[str, Any]:
+    return {
+        "id": schedule.id,
+        "employee_id": schedule.employee_id,
+        "employee_name": employee.name if employee else None,
+        "start_time": schedule.start_time,
+        "end_time": schedule.end_time,
+        "timezone": schedule.timezone,
+        "work_days": schedule.work_days,
+        "active": schedule.active,
+    }
+
+
+@router.get("/workforce/shifts")
+async def list_workforce_shifts() -> list[dict[str, Any]]:
+    with SessionLocal() as db:
+        schedules = db.query(ShiftSchedule).order_by(ShiftSchedule.employee_id).all()
+        employees = {employee.id: employee for employee in db.query(Employee).all()}
+        return [_shift_payload(schedule, employees.get(schedule.employee_id)) for schedule in schedules]
+
+
+@router.get("/workforce/shifts/{employee_id}")
+async def get_workforce_shift(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee or employee.archived:
+            raise HTTPException(404, "الموظف غير موجود")
+        schedule = db.query(ShiftSchedule).filter(ShiftSchedule.employee_id == employee_id).first()
+        if not schedule:
+            schedule = ShiftSchedule(employee_id=employee_id)
+            db.add(schedule)
+            db.commit()
+            db.refresh(schedule)
+        return _shift_payload(schedule, employee)
+
+
+@router.put("/workforce/shifts/{employee_id}")
+async def update_workforce_shift(employee_id: str, payload: ShiftUpdate) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee or employee.archived:
+            raise HTTPException(404, "الموظف غير موجود")
+        schedule = db.query(ShiftSchedule).filter(ShiftSchedule.employee_id == employee_id).first()
+        if not schedule:
+            schedule = ShiftSchedule(employee_id=employee_id)
+            db.add(schedule)
+        schedule.start_time = payload.start_time
+        schedule.end_time = payload.end_time
+        schedule.timezone = payload.timezone
+        schedule.work_days = payload.work_days
+        schedule.active = payload.active
+        db.commit()
+        db.refresh(schedule)
+        return _shift_payload(schedule, employee)
 
 
 # --------------------------------------------------------------------- websockets

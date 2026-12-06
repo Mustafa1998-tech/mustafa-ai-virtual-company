@@ -48,3 +48,22 @@ def test_workforce_clock_in_and_out_records_attendance() -> None:
     assert clock_in.json()["status"] == "present"
     assert clock_out.status_code == 200
     assert clock_out.json()["status"] == "off_duty"
+
+
+def test_workforce_shift_can_be_saved_and_read() -> None:
+    with client() as api:
+        response = api.put(
+            "/api/workforce/shifts/developer",
+            json={
+                "start_time": "09:00",
+                "end_time": "17:00",
+                "timezone": "Asia/Riyadh",
+                "work_days": "0,1,2,3,4",
+                "active": True,
+            },
+        )
+        fetched = api.get("/api/workforce/shifts/developer")
+    assert response.status_code == 200
+    assert fetched.status_code == 200
+    assert fetched.json()["start_time"] == "09:00"
+    assert fetched.json()["employee_id"] == "developer"

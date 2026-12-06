@@ -95,6 +95,18 @@ class AttendanceRecord(Base):
     status: Mapped[str] = mapped_column(String(24), default="present")
 
 
+class ShiftSchedule(Base):
+    __tablename__ = "shift_schedules"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("shift"))
+    employee_id: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    start_time: Mapped[str] = mapped_column(String(5), default="09:00")
+    end_time: Mapped[str] = mapped_column(String(5), default="17:00")
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Riyadh")
+    work_days: Mapped[str] = mapped_column(String(32), default="0,1,2,3,4")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Message(Base):
     __tablename__ = "messages"
 

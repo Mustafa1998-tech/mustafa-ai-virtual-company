@@ -46,6 +46,14 @@ class MessageCreate(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=120)
 
 
+class ShiftUpdate(BaseModel):
+    start_time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    end_time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    timezone: str = "Asia/Riyadh"
+    work_days: str = "0,1,2,3,4"
+    active: bool = True
+
+
 class TaskDecision(BaseModel):
     note: str = ""
 
