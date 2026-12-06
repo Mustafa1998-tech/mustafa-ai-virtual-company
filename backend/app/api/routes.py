@@ -48,6 +48,7 @@ from app.models.schemas import (
     MeetingCreate,
     MeetingEnd,
     MessageCreate,
+    OrchestrationCreate,
     MissionCreate,
     ModelUpdate,
     PermissionsUpdate,
@@ -63,10 +64,26 @@ from app.services.company import company
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
 from app.services.ollama import OllamaError
+from app.orchestration.orchestrator import OrchestrationError, Orchestrator
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
+
+
+@router.post("/orchestration/plans", status_code=201)
+async def create_orchestration_plan(body: OrchestrationCreate) -> dict[str, Any]:
+    try:
+        plan = Orchestrator().create_plan_tasks(
+            company, title=body.title, description=body.description, acceptance=body.acceptance
+        )
+    except OrchestrationError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    with SessionLocal() as db:
+        root_task = db.get(Task, plan["root_task_id"])
+    if root_task:
+        await company.assign_task(root_task, message="تم إنشاء خطة Orchestrator مرتبطة بموظفين حقيقيين")
+    return plan
 
 
 @router.post("/workforce/attendance/clock-in/{employee_id}")

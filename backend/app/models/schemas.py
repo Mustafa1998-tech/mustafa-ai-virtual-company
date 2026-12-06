@@ -54,6 +54,12 @@ class ShiftUpdate(BaseModel):
     active: bool = True
 
 
+class OrchestrationCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=240)
+    description: str = Field(min_length=1, max_length=8000)
+    acceptance: str = ""
+
+
 class TaskDecision(BaseModel):
     note: str = ""
 
