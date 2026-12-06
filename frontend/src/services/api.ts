@@ -81,7 +81,7 @@ export const api = {
       `/api/employees/${encodeURIComponent(id)}/skills/${encodeURIComponent(skillId)}`,
       { method: "DELETE" },
     ),
-  sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string }) =>
+  sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string; conversation_id?: string; message_type?: string; idempotency_key?: string }) =>
     request<{ id: string; task_id: string }>("/api/messages", {
       method: "POST",
       body: JSON.stringify(payload),

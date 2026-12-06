@@ -93,6 +93,11 @@ class Message(Base):
     recipient_id: Mapped[str] = mapped_column(String(40))
     task_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     content: Mapped[str] = mapped_column(Text)
+    conversation_id: Mapped[str] = mapped_column(String(40), index=True, default=lambda: new_id("conv"))
+    message_type: Mapped[str] = mapped_column(String(32), default="direct")
+    hop_count: Mapped[int] = mapped_column(Integer, default=0)
+    parent_message_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

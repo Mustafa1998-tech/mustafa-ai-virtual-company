@@ -59,6 +59,13 @@ def ensure_schema() -> None:
             "agenda": "TEXT NOT NULL DEFAULT ''",
             "minutes": "TEXT NOT NULL DEFAULT ''",
         },
+        "messages": {
+            "conversation_id": "VARCHAR(40) NOT NULL DEFAULT ''",
+            "message_type": "VARCHAR(32) NOT NULL DEFAULT 'direct'",
+            "hop_count": "INTEGER NOT NULL DEFAULT 0",
+            "parent_message_id": "VARCHAR(40)",
+            "idempotency_key": "VARCHAR(120)",
+        },
     }
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())

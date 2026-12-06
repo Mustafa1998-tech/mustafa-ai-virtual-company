@@ -39,6 +39,11 @@ class MessageCreate(BaseModel):
     sender_id: str = "ceo"
     recipient_id: str = Field(min_length=1, max_length=40)
     content: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    message_type: str = "direct"
+    hop_count: int = Field(default=0, ge=0, le=8)
+    parent_message_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=120)
 
 
 class TaskDecision(BaseModel):
