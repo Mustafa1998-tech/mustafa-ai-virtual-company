@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from sqlalchemy import or_, select
 
 from app.agents.tooling import (
@@ -813,6 +813,10 @@ async def messages(limit: int = 50) -> list[dict[str, Any]]:
 @router.post("/messages", status_code=201)
 async def send_message(body: MessageCreate) -> dict[str, Any]:
     with SessionLocal() as db:
+        if body.idempotency_key:
+            existing = db.query(Message).filter(Message.idempotency_key == body.idempotency_key).one_or_none()
+            if existing:
+                return JSONResponse(status_code=200, content={"id": existing.id, "task_id": existing.task_id, "recipient_id": existing.recipient_id, "content": existing.content, "conversation_id": existing.conversation_id, "message_type": existing.message_type, "hop_count": existing.hop_count})
         recipient = db.get(Employee, body.recipient_id)
         if not recipient or recipient.archived:
             raise HTTPException(404, "الموظف المستلم غير موجود")
@@ -830,6 +834,11 @@ async def send_message(body: MessageCreate) -> dict[str, Any]:
             recipient_id=body.recipient_id,
             task_id=task.id,
             content=body.content,
+            conversation_id=body.conversation_id or f"conv_{task.id}",
+            message_type=body.message_type,
+            hop_count=body.hop_count,
+            parent_message_id=body.parent_message_id,
+            idempotency_key=body.idempotency_key,
         )
         db.add(message)
         db.commit()
@@ -840,6 +849,9 @@ async def send_message(body: MessageCreate) -> dict[str, Any]:
         "task_id": task.id,
         "recipient_id": body.recipient_id,
         "content": body.content,
+        "conversation_id": message.conversation_id,
+        "message_type": message.message_type,
+        "hop_count": message.hop_count,
     }
 
 
@@ -1024,6 +1036,7 @@ async def get_settings() -> dict[str, Any]:
             "max_concurrency": {"min": 1, "max": 8, "type": "int"},
             "reports_limit": {"min": 20, "max": 1000, "type": "int"},
             "auto_recover": {"type": "bool"},
+            "run_tests_requires_approval": {"type": "bool"},
         },
     }
 

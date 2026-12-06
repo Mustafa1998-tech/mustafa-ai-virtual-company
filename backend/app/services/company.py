@@ -26,7 +26,6 @@ from app.database.models import (
     Message,
     SystemState,
     Task,
-    ToolExecution,
     new_id,
     utcnow,
 )
@@ -44,6 +43,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_concurrency": AGENT_MAX_CONCURRENCY,
     "reports_limit": 200,
     "auto_recover": True,
+    "run_tests_requires_approval": False,
 }
 
 SETTING_LIMITS: dict[str, tuple[float, float]] = {
@@ -131,7 +131,9 @@ class Company:
             self._set_system(db, "paused", "false")
             self._set_system(db, "stopped", "false")
             self._settings = self._load_settings(db)
-            recovered_failed, requeued_tasks = self._recover_tasks(db)
+            recovered_failed, requeued_tasks = self._recover_tasks(
+                db, bool(self._settings.get("auto_recover", True))
+            )
 
         self.runner = AgentRunner(self)
         self.paused = False
@@ -182,7 +184,7 @@ class Company:
 
     @staticmethod
     def _coerce_setting(key: str, value: Any) -> Any:
-        if key == "auto_recover":
+        if key in {"auto_recover", "run_tests_requires_approval"}:
             if isinstance(value, str):
                 return value.strip().lower() in {"1", "true", "yes", "on"}
             return bool(value)
@@ -220,6 +222,8 @@ class Company:
         self._settings = merged
         with SessionLocal() as db:
             self._set_system(db, "settings", json.dumps(merged, ensure_ascii=False))
+        if self.runner is not None and "max_concurrency" in changed:
+            await self.runner.set_concurrency(merged["max_concurrency"])
         await self.publish(
             event(
                 "system.settings_updated",
@@ -230,8 +234,14 @@ class Company:
         return merged
 
     @staticmethod
-    def _recover_tasks(db) -> tuple[int, list[str]]:
-        """Fail orphaned running tasks and requeue work that never started."""
+    def _recover_tasks(db, auto_recover: bool = True) -> tuple[int, list[str]]:
+        """Fail orphaned running tasks and requeue work that never started.
+
+        A task cannot be resumed mid-run without a checkpoint, so ``running``
+        always becomes a documented failure. Requeueing ``queued`` work honours
+        the ``auto_recover`` setting; when disabled the tasks stay queued for a
+        manual retry instead of being claimed silently.
+        """
         now = utcnow()
         running = db.scalars(select(Task).where(Task.status == "running")).all()
         for task in running:
@@ -247,6 +257,8 @@ class Company:
                 employee.status = "idle"
                 employee.animation_state = "idle"
         db.commit()
+        if not auto_recover:
+            return len(running), []
         requeue = [task.id for task in queued if task.assigned_to]
         return len(running), requeue
 
@@ -463,18 +475,20 @@ class Company:
         return task
 
     def delete_task(self, task_id: str) -> bool:
+        """Remove a task from the operating views without erasing its evidence.
+
+        Tool executions, messages and activities are append-only audit data:
+        deleting a task must never destroy the record of what agents did.
+        """
         with SessionLocal() as db:
             task = db.get(Task, task_id)
             if not task:
                 return False
             if task.status == "running":
                 raise ValueError("لا يمكن حذف مهمة قيد التنفيذ. أوقفها أولاً.")
-            db.query(ToolExecution).filter(ToolExecution.task_id == task_id).delete()
-            db.query(Message).filter(Message.task_id == task_id).delete()
             db.query(Task).filter(Task.parent_task_id == task_id).update(
                 {"parent_task_id": None}
             )
-            db.query(Activity).filter(Activity.task_id == task_id).delete()
             db.delete(task)
             db.commit()
             return True

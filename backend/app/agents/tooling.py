@@ -61,7 +61,8 @@ def normalize_permissions(names: list[str] | set[str] | None) -> list[str]:
     seen: list[str] = []
     for raw in names or []:
         tool = normalize_tool_name(raw)
-        if tool in TOOL_CATALOG and tool not in seen:
+        # Protected tools are derived from role policy, never granted by a row.
+        if tool in TOOL_CATALOG and tool not in PROTECTED_TOOLS and tool not in seen:
             seen.append(tool)
     return seen
 
@@ -136,6 +137,10 @@ def tools_for_employee(db: Session, employee: Employee) -> set[str]:
     for row in explicit_rows:
         tool = normalize_tool_name(row.tool_name)
         if not tool or tool not in TOOL_CATALOG:
+            continue
+        # A stored row must never grant or deny a protected tool: approval and
+        # task closure follow the execution flow, not the permission table.
+        if tool in PROTECTED_TOOLS:
             continue
         explicit = True
         if (row.permission_level or "allow").lower() == "deny":

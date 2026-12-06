@@ -34,6 +34,14 @@ CORS_ORIGINS = [
     "http://127.0.0.1:8000",
 ]
 
+# http_check is deliberately narrow: the local API health endpoint only.
+# Extend with care through HTTP_CHECK_ALLOWED_PATHS (comma separated globs).
+HTTP_CHECK_ALLOWED_PATHS = tuple(
+    item.strip()
+    for item in os.getenv("HTTP_CHECK_ALLOWED_PATHS", "/api/health").split(",")
+    if item.strip()
+)
+
 # Preferred local models, in order. Detection is always live; never assumed.
 PREFERRED_MODELS = [
     "qwen2.5:7b",

@@ -89,6 +89,7 @@ export interface CompanySettings {
   max_concurrency: number;
   reports_limit: number;
   auto_recover: boolean;
+  run_tests_requires_approval: boolean;
 }
 
 export interface Artifact {

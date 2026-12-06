@@ -28,6 +28,7 @@ from app.database.db import SessionLocal
 from app.database.models import Employee, Message, Task, ToolExecution, utcnow
 from app.events.bus import event
 from app.services.ollama import OllamaError, ollama
+from app.services.permissions import PermissionEngine
 from app.tools import workspace
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -47,6 +48,54 @@ class ApprovalPending(RuntimeError):
         super().__init__(action)
         self.approval_task_id = approval_task_id
         self.action = action
+
+
+class ConcurrencyLimiter:
+    """Semaphore whose limit can change at runtime from company settings."""
+
+    def __init__(self, limit: int = AGENT_MAX_CONCURRENCY) -> None:
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._condition: asyncio.Condition | None = None
+
+    def _cond(self) -> asyncio.Condition:
+        if self._condition is None:
+            self._condition = asyncio.Condition()
+        return self._condition
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    async def acquire(self) -> None:
+        cond = self._cond()
+        async with cond:
+            await cond.wait_for(lambda: self._active < self._limit)
+            self._active += 1
+
+    async def release(self) -> None:
+        cond = self._cond()
+        async with cond:
+            self._active = max(0, self._active - 1)
+            cond.notify()
+
+    async def set_limit(self, limit: int) -> None:
+        cond = self._cond()
+        async with cond:
+            self._limit = max(1, min(8, int(limit)))
+            cond.notify_all()
+
+    async def __aenter__(self) -> "ConcurrencyLimiter":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.release()
+
 
 
 @dataclass
@@ -82,9 +131,14 @@ def extract_json(text: str) -> dict[str, Any]:
 class AgentRunner:
     def __init__(self, company: "Company") -> None:
         self.company = company
-        self.semaphore = asyncio.Semaphore(AGENT_MAX_CONCURRENCY)
+        self.limiter = ConcurrencyLimiter(
+            int(company.setting("max_concurrency", AGENT_MAX_CONCURRENCY))
+        )
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._reset_timers: set[asyncio.Task[Any]] = set()
+
+    async def set_concurrency(self, limit: int) -> None:
+        await self.limiter.set_limit(limit)
 
     # ---------------------------------------------------------------- scheduling
     def schedule(self, task_id: str) -> None:
@@ -129,6 +183,24 @@ class AgentRunner:
         await self.company.pause_event.wait()
         if task.assigned_to and not self.company.stopped:
             await self.company.set_state(task.assigned_to, status="thinking", animation="thinking")
+
+    @staticmethod
+    def _workspace_root(employee: Employee):
+        """Isolated workspace root for one employee (never the shared root)."""
+        return workspace.employee_root(employee.id, employee.workspace_path)
+
+    @staticmethod
+    def _tests_approved(task: Task) -> bool:
+        """True when the CEO already approved a run_tests action for this task."""
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(Task).where(Task.parent_task_id == task.id, Task.status == "completed")
+            ).all()
+        for row in rows:
+            pending = parse_pending_action(row.pending_action)
+            if normalize_tool_name(str(pending.get("tool") or "")) == "run_tests":
+                return True
+        return False
 
     def _context_block(self, task: Task, employee: Employee) -> str:
         with SessionLocal() as db:
@@ -222,7 +294,7 @@ class AgentRunner:
                     lines.append(f"- {item.title}: {(item.result or '')[:240]}")
             lines.append("")
             lines.append("ملفات مساحة العمل:")
-            listing = workspace.list_files(".")
+            listing = workspace.list_files(".", self._workspace_root(employee))
             lines.append(listing.output[:1200])
         return "\n".join(lines)[:7000]
 
@@ -309,7 +381,7 @@ class AgentRunner:
 
     # ---------------------------------------------------------------------- run
     async def _run(self, task_id: str) -> None:
-        async with self.semaphore:
+        async with self.limiter:
             if self.company.stopped:
                 return
             task, employee = self._load(task_id)
@@ -594,10 +666,11 @@ class AgentRunner:
         tool = normalize_tool_name(tool)
         with SessionLocal() as db:
             allowed = tools_for_employee(db, employee)
-        if tool not in allowed:
+        decision = PermissionEngine(allowed).check(tool)
+        if not decision.allowed:
             text = (
-                f"الأداة {requested} غير مسموحة لدور {employee.id}. "
-                f"المسموح: {', '.join(sorted(allowed))}. استخدم أداة مسموحة أو أنهِ المهمة."
+                f"{decision.reason}. المسموح: {', '.join(sorted(allowed))}. "
+                "استخدم أداة مسموحة أو أنهِ المهمة."
             )
             await self._log_tool(
                 employee_id=employee.id, task_id=task.id, tool=requested, args=args, result=text, status="blocked"
@@ -608,10 +681,39 @@ class AgentRunner:
                     employee_id=employee.id,
                     task_id=task.id,
                     message=text,
-                    data={"tool": requested, "reason": "role_policy"},
+                    data={"tool": requested, "reason": "permission_policy"},
                 )
             )
             return ToolOutcome(text=text)
+
+        # Company policy can require a CEO decision before pytest executes code
+        # written by an agent. One approval covers the parent task.
+        if (
+            tool == "run_tests"
+            and bool(self.company.setting("run_tests_requires_approval", False))
+            and not self._tests_approved(task)
+        ):
+            action = f"تشغيل الاختبارات: {args.get('path') or '.'}"
+            text, approval_id = await self._request_approval(
+                task,
+                employee,
+                {
+                    "action": action,
+                    "reason": "سياسة الشركة تتطلب موافقة قبل تشغيل pytest داخل مساحة العمل",
+                    "tool": "run_tests",
+                    "args": args,
+                },
+            )
+            await self._log_tool(
+                employee_id=employee.id,
+                task_id=task.id,
+                tool=tool,
+                args=args,
+                result=text,
+                status="pending_approval",
+                requires_approval=True,
+            )
+            raise ApprovalPending(approval_id, action)
 
         animation = {
             "write_file": "typing",
@@ -665,21 +767,24 @@ class AgentRunner:
         text = ""
         status = "ok"
         approval_id: str | None = None
+        root = self._workspace_root(employee)
         try:
             if tool == "write_file":
-                result = workspace.write_file(str(args.get("path") or ""), str(args.get("content") or ""))
+                result = workspace.write_file(
+                    str(args.get("path") or ""), str(args.get("content") or ""), root
+                )
                 text = result.output
                 status = "ok" if result.ok else "error"
             elif tool == "read_file":
-                result = workspace.read_file(str(args.get("path") or ""))
+                result = workspace.read_file(str(args.get("path") or ""), root)
                 text = result.output
                 status = "ok" if result.ok else "error"
             elif tool == "list_files":
-                result = workspace.list_files(str(args.get("path") or "."))
+                result = workspace.list_files(str(args.get("path") or "."), root)
                 text = result.output
                 status = "ok" if result.ok else "error"
             elif tool == "run_tests":
-                result = await workspace.run_pytest(str(args.get("path") or "."))
+                result = await workspace.run_pytest(str(args.get("path") or "."), root)
                 text = result.output[-6000:]
                 status = "ok" if result.ok else "error"
             elif tool == "http_check":
@@ -901,6 +1006,7 @@ class AgentRunner:
             parent = db.get(Task, approval.parent_task_id) if approval.parent_task_id else None
             employee = db.get(Employee, approval.assigned_to) if approval.assigned_to else None
             pending = parse_pending_action(approval.pending_action)
+            allowed = tools_for_employee(db, employee) if employee is not None else set()
         if not approve:
             with SessionLocal() as db:
                 row = db.get(Task, approval_task_id)
@@ -929,6 +1035,10 @@ class AgentRunner:
 
         tool = normalize_tool_name(str(pending.get("tool") or ""))
         pending_args = pending.get("args") if isinstance(pending.get("args"), dict) else {}
+        if tool and employee is not None:
+            decision = PermissionEngine(allowed).check(tool)
+            if not decision.allowed:
+                raise ValueError(f"تعذر تنفيذ الإجراء المعتمد: {decision.reason}")
         executed = False
         text = note or "تمت الموافقة دون إجراء تنفيذي محدد."
         status = "ok"

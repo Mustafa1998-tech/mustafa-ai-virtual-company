@@ -1217,6 +1217,7 @@ export class UiShell {
           ${numberField("max_concurrency", "أقصى عدد وكلاء متزامنين")}
           ${numberField("reports_limit", "حد صفوف التقارير")}
           <label class="toggle-row settings-toggle"><span>استعادة المهام تلقائياً عند بدء التشغيل</span><input type="checkbox" name="auto_recover" ${values.auto_recover ? "checked" : ""} /></label>
+          <label class="toggle-row settings-toggle"><span>طلب موافقة المدير التنفيذي قبل تشغيل الاختبارات</span><input type="checkbox" name="run_tests_requires_approval" ${values.run_tests_requires_approval ? "checked" : ""} /></label>
           <div class="dialog-foot" style="justify-content:flex-start;padding:6px 0 0">
             <button class="btn btn-primary" type="submit">${icons.checkCircle}<span>حفظ الإعدادات</span></button>
           </div>
@@ -1311,6 +1312,7 @@ export class UiShell {
       max_concurrency: Number(data.get("max_concurrency")),
       reports_limit: Number(data.get("reports_limit")),
       auto_recover: data.get("auto_recover") === "on",
+      run_tests_requires_approval: data.get("run_tests_requires_approval") === "on",
     };
     const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
     if (submit) submit.disabled = true;
