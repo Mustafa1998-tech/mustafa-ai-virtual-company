@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
-from app.agents.prompts import ALLOWED_TOOLS, build_system_prompt, build_user_prompt
+from app.agents.prompts import build_system_prompt, build_user_prompt
+from app.agents.policy import allowed_tools_for_employee, is_active_employee
 from app.config import (
     AGENT_MAX_CONCURRENCY,
     AGENT_MAX_STEPS,
@@ -26,8 +27,6 @@ if TYPE_CHECKING:  # pragma: no cover
     from app.services.company import Company
 
 logger = logging.getLogger(__name__)
-
-VALID_EMPLOYEES = {"ceo-assistant", "cto", "developer", "qa-engineer"}
 
 
 class AgentFailure(RuntimeError):
@@ -185,7 +184,7 @@ class AgentRunner:
         context_block: str,
         tool_results: list[str],
     ) -> dict[str, Any]:
-        system = build_system_prompt(employee)
+        system = build_system_prompt(employee, allowed_tools_for_employee(employee.id))
         user = build_user_prompt(
             task, employee_id=employee.id, context_block=context_block, tool_results=tool_results
         )
@@ -469,7 +468,7 @@ class AgentRunner:
         args: dict[str, Any],
         tool_results: list[str],
     ) -> ToolOutcome:
-        allowed = ALLOWED_TOOLS.get(employee.id, set())
+        allowed = allowed_tools_for_employee(employee.id)
         if tool not in allowed:
             text = (
                 f"الأداة {tool} غير مسموحة لدور {employee.id}. "
@@ -592,8 +591,8 @@ class AgentRunner:
 
     async def _delegate(self, task: Task, employee: Employee, args: dict[str, Any]) -> str:
         assignee = str(args.get("assignee") or "").strip()
-        if assignee not in VALID_EMPLOYEES:
-            return f"زميل غير معروف: {assignee}. المتاح: {', '.join(sorted(VALID_EMPLOYEES))}"
+        if not is_active_employee(assignee):
+            return f"زميل غير معروف أو مؤرشف: {assignee}. استخدم معرّف موظف نشط من الشركة."
         if assignee == employee.id:
             return "لا يمكن إحالة المهمة إلى النفس."
         title = str(args.get("title") or "").strip()[:240]
@@ -645,8 +644,8 @@ class AgentRunner:
     async def _send_message(self, task: Task, employee: Employee, args: dict[str, Any]) -> str:
         recipient = str(args.get("to") or "").strip()
         content = str(args.get("content") or "").strip()
-        if recipient not in VALID_EMPLOYEES:
-            return f"مستلم غير معروف: {recipient}"
+        if not is_active_employee(recipient):
+            return f"مستلم غير معروف أو مؤرشف: {recipient}"
         if not content:
             return "send_message يتطلب content"
         with SessionLocal() as db:
