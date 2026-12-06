@@ -25,6 +25,7 @@ from app.config import DATABASE_URL, WORKSPACE_DIR
 from app.database.db import SessionLocal
 from app.database.models import (
     Activity,
+    AttendanceRecord,
     Employee,
     EmployeePermission,
     EmployeeSkill,
@@ -64,6 +65,43 @@ from app.services.ollama import OllamaError
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
+
+
+@router.post("/workforce/attendance/clock-in/{employee_id}")
+async def clock_in(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee or employee.archived:
+            raise HTTPException(404, "الموظف غير موجود")
+        open_record = db.query(AttendanceRecord).filter(AttendanceRecord.employee_id == employee_id, AttendanceRecord.clock_out.is_(None)).first()
+        if open_record:
+            return {"id": open_record.id, "employee_id": employee_id, "status": "present", "clock_in": company._iso(open_record.clock_in)}
+        record = AttendanceRecord(employee_id=employee_id, status="present")
+        employee.online = True
+        if employee.status in {"offline", "waiting"}:
+            employee.status = "idle"
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        return {"id": record.id, "employee_id": employee_id, "status": "present", "clock_in": company._iso(record.clock_in)}
+
+
+@router.post("/workforce/attendance/clock-out/{employee_id}")
+async def clock_out(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        employee = db.get(Employee, employee_id)
+        if not employee or employee.archived:
+            raise HTTPException(404, "الموظف غير موجود")
+        record = db.query(AttendanceRecord).filter(AttendanceRecord.employee_id == employee_id, AttendanceRecord.clock_out.is_(None)).order_by(AttendanceRecord.clock_in.desc()).first()
+        if not record:
+            return {"employee_id": employee_id, "status": "off_duty", "clock_out": None}
+        record.clock_out = utcnow()
+        record.status = "off_duty"
+        employee.online = False
+        employee.status = "offline"
+        employee.animation_state = "offline"
+        db.commit()
+        return {"id": record.id, "employee_id": employee_id, "status": "off_duty", "clock_out": company._iso(record.clock_out)}
 
 
 # --------------------------------------------------------------------- websockets

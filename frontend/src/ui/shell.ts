@@ -375,6 +375,9 @@ export class UiShell {
       } else if (action === "employee-delete") {
         const id = target.dataset.id;
         if (id) void this.archiveEmployee(id);
+      } else if (action === "clock-in" || action === "clock-out") {
+        const id = target.dataset.id;
+        if (id) void this.changeAttendance(id, action === "clock-in");
       } else if (action === "task-approve") {
         const id = target.dataset.id;
         if (id) void this.decideTask(id, true);
@@ -1934,6 +1937,10 @@ export class UiShell {
             <span>استراحة قهوة</span>
             <button class="switch ${onBreak ? "on" : ""}" data-action="toggle-break" data-id="${esc(detail.id)}" data-on="${onBreak}" aria-label="تبديل الاستراحة"></button>
           </div>
+          <div class="drawer-attendance-actions">
+            <button class="btn btn-primary" data-action="clock-in" data-id="${esc(detail.id)}">تسجيل حضور</button>
+            <button class="btn btn-ghost" data-action="clock-out" data-id="${esc(detail.id)}">تسجيل انصراف</button>
+          </div>
         </div>
         <div class="drawer-section">
           <div class="drawer-section-title">${icons.task}<span>المسؤوليات</span></div>
@@ -2021,6 +2028,18 @@ export class UiShell {
       this.toast(error instanceof Error ? error.message : "تعذر إرسال الرسالة", "error");
     } finally {
       if (submit) submit.disabled = false;
+    }
+  }
+
+  private async changeAttendance(id: string, clockIn: boolean): Promise<void> {
+    try {
+      if (clockIn) await api.clockIn(id);
+      else await api.clockOut(id);
+      this.toast(clockIn ? "تم تسجيل حضور الموظف" : "تم تسجيل انصراف الموظف", "success");
+      await this.callbacks.onChanged();
+      await this.openEmployee(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحديث الحضور", "error");
     }
   }
 

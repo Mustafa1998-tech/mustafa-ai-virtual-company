@@ -85,6 +85,16 @@ class Activity(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class AttendanceRecord(Base):
+    __tablename__ = "attendance_records"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("att"))
+    employee_id: Mapped[str] = mapped_column(String(40), index=True)
+    clock_in: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    clock_out: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="present")
+
+
 class Message(Base):
     __tablename__ = "messages"
 

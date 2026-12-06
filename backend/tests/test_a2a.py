@@ -38,3 +38,13 @@ def test_a2a_duplicate_idempotency_key_returns_same_message() -> None:
     assert second.status_code == 200
     assert second.json()["id"] == first.json()["id"]
     assert second.json()["task_id"] == first.json()["task_id"]
+
+
+def test_workforce_clock_in_and_out_records_attendance() -> None:
+    with client() as api:
+        clock_in = api.post("/api/workforce/attendance/clock-in/developer")
+        clock_out = api.post("/api/workforce/attendance/clock-out/developer")
+    assert clock_in.status_code == 200
+    assert clock_in.json()["status"] == "present"
+    assert clock_out.status_code == 200
+    assert clock_out.json()["status"] == "off_duty"

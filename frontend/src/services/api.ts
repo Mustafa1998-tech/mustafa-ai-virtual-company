@@ -86,6 +86,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  clockIn: (id: string) => request<{ status: string }>(`/api/workforce/attendance/clock-in/${id}`, { method: "POST" }),
+  clockOut: (id: string) => request<{ status: string }>(`/api/workforce/attendance/clock-out/${id}`, { method: "POST" }),
   models: () => request<{ ollama: Record<string, unknown>; models: OllamaModel[] }>("/api/models"),
   tools: () => request<ToolInfo[]>("/api/tools"),
   createMission: (payload: { title: string; description: string; acceptance: string }) =>
