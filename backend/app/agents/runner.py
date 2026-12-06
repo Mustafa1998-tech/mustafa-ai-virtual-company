@@ -329,6 +329,9 @@ class AgentRunner:
                 )
 
             if tool_name == "finish_task":
+                if "finish_task" not in allowed_tools_for_employee(employee.id):
+                    tool_results.append("finish_task مرفوض: لا تملك صلاحية إغلاق المهام.")
+                    continue
                 violation = self._validate_finish(employee.id, tool_results)
                 if violation:
                     tool_results.append(f"finish_task مرفوض: {violation}")
