@@ -6,9 +6,9 @@ from app.database.models import Employee, Task
 
 TOOL_SPEC = """
 الأدوات المسموحة (اختر أداة واحدة فقط في كل خطوة):
-1. delegate_task  args: {"assignee": "cto|developer|qa-engineer|ceo-assistant", "title": "...", "description": "...", "acceptance": "..."}
+1. delegate_task  args: {"assignee": "معرّف أي موظف نشط في الشركة", "title": "...", "description": "...", "acceptance": "..."}
    ينشئ مهمة حقيقية جديدة لزميل. استخدمه عندما تكون المهمة من اختصاص زميل.
-2. send_message   args: {"to": "cto|developer|qa-engineer|ceo-assistant", "content": "..."}
+2. send_message   args: {"to": "معرّف أي موظف نشط في الشركة", "content": "..."}
    رسالة عمل حقيقية تُسجَّل وتظهر في sجل التواصل.
 3. write_file     args: {"path": "relative/path.py", "content": "..."}
    يكتب ملفاً داخل مساحة العمل المعزولة فقط. ممنوع المسارات المطلقة أو ..
@@ -43,8 +43,8 @@ ROLE_PROMPTS = {
 أنت لا تكتب الكود ولا تنفّذ الاختبارات بنفسك. الأدوات المتاحة لك هي الإحالة والتواصل وإغلاق المهمة فقط.
 عند وصول توجيه جديد:
 - لخّص الهدف ومعايير القبول في thought.
-- استخدم delegate_task لإحالة التحليل المعماري إلى cto (إلزامي).
-- استخدم delegate_task لإحالة التحقق إلى qa-engineer عند الحاجة.
+- استخدم delegate_task لإحالة التحليل إلى الموظف النشط الأنسب وفق تخصصه ومسؤولياته.
+- أحِل التحقق إلى موظف الجودة النشط إن وجد.
 - يمكنك إرسال رسالة توضيحية للمطور عبر send_message.
 - لا تستخدم write_file أو run_tests مطلقاً.
 - بعد إنشاء الإحالات، أنهِ مهمتك فوراً عبر finish_task بتقرير تنفيذي يوضح ما تم إحالته فعلاً.
@@ -177,16 +177,39 @@ EMPLOYEE_SEED = [
 ]
 
 
-def build_system_prompt(employee: Employee) -> str:
+def build_system_prompt(employee: Employee, allowed_tools: set[str] | None = None) -> str:
+    from sqlalchemy import select
+    from app.database.db import SessionLocal
+    from app.database.models import EmployeeSkill, Skill
+
     responsibilities = json.loads(employee.responsibilities or "[]")
-    role = ROLE_PROMPTS.get(employee.id, "أنت موظف في شركة Mustafa AI Virtual Company.")
-    allowed = ", ".join(sorted(ALLOWED_TOOLS.get(employee.id, set())))
+    role = ROLE_PROMPTS.get(employee.id, "أنت موظف متخصص في شركة Mustafa AI Virtual Company. التزم بمسمّاك الوظيفي ومسؤولياتك ومهاراتك المسجلة.")
+    custom = (employee.system_prompt or "").strip()
+    allowed_set = allowed_tools if allowed_tools is not None else ALLOWED_TOOLS.get(employee.id, set())
+    allowed = ", ".join(sorted(allowed_set))
+    skill_blocks: list[str] = []
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(Skill).join(EmployeeSkill, EmployeeSkill.skill_id == Skill.id)
+            .where(EmployeeSkill.employee_id == employee.id).order_by(Skill.name)
+        ).all()
+        total = 0
+        for skill in rows:
+            block = f"### {skill.name} ({skill.version})\n{skill.content}"
+            remaining = 18000 - total
+            if remaining <= 0:
+                break
+            skill_blocks.append(block[:remaining])
+            total += min(len(block), remaining)
+    skills = "\n\n".join(skill_blocks) if skill_blocks else "لا توجد مهارات مخصصة مرتبطة بك."
     return (
         f"{role}\n"
+        f"{custom}\n"
         f"هويتك: {employee.name} ({employee.title_en}) — ID: {employee.id}.\n"
         f"مسؤولياتك المسجلة: {'، '.join(responsibilities)}.\n"
         f"نموذجك المحلي: {employee.model}.\n"
-        f"الأدوات المسموحة لدورك فقط: {allowed}. أي أداة خارجها مرفوضة.\n"
+        f"الأدوات المسموحة لك فقط: {allowed}. أي أداة خارجها مرفوضة.\n"
+        f"المهارات المسندة إليك (تعليمات تشغيلية):\n{skills}\n"
         "بيئة العمل: شركة افتراضية محلية بالكامل، Ollama محلي، مساحة عمل معزولة.\n"
         f"{TOOL_SPEC}"
     )

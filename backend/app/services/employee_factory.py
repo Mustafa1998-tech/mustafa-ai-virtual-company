@@ -10,6 +10,7 @@ from app.events.bus import event
 from app.services.office_manager import OfficeCapacityError, OfficeManager
 from app.services.skills import SkillManager
 from app.services.workspaces import WorkspaceManager
+from app.agents.policy import default_dynamic_permissions
 
 
 class ProvisioningError(ValueError):
@@ -70,7 +71,7 @@ class EmployeeFactory:
                         db.flush()
                     skill.description, skill.version, skill.category, skill.content = draft.description, draft.version, draft.category, draft.content
                     db.add(EmployeeSkill(employee_id=employee_id, skill_id=skill.id))
-                for tool in sorted(set(request.permissions)):
+                for tool in sorted(default_dynamic_permissions(job_title=request.job_title, is_manager=request.is_manager, requested=request.permissions)):
                     db.add(EmployeePermission(employee_id=employee_id, tool_name=tool, permission_level="allow"))
                 db.add(Workstation(id=position.id, zone_id=position.zone_id, position_x=position.x, position_y=position.y, position_z=position.z, rotation=position.rotation, status="occupied", employee_id=employee_id))
                 employee.desk_x, employee.desk_y, employee.desk_z, employee.facing = position.x, position.y, position.z, position.rotation
