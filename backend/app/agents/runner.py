@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 
 from app.agents.prompts import ALLOWED_TOOLS, build_system_prompt, build_user_prompt
+from app.agents.visual_state import tool_visual_state
 from app.agents.tooling import (
     build_profile,
     dump_pending_action,
@@ -813,24 +814,15 @@ class AgentRunner:
             )
             raise ApprovalPending(approval_id, action)
 
-        animation = {
-            "write_file": "typing",
-            "read_file": "thinking",
-            "list_files": "thinking",
-            "run_tests": "typing",
-            "http_check": "thinking",
-            "delegate_task": "walking",
-            "send_message": "talking",
-            "request_approval": "talking",
-        }.get(tool, "thinking")
-        await self.company.set_state(employee.id, status=animation, animation=animation)
+        status, visual = tool_visual_state(tool)
+        await self.company.set_state(employee.id, status=status, animation=visual)
         await self.company.publish(
             event(
                 "agent.tool_executing",
                 employee_id=employee.id,
                 task_id=task.id,
                 message=f"ينفّذ أداة: {tool}",
-                data={"tool": tool, "args": self._safe_args_preview(args), "animation": animation},
+                data={"tool": tool, "args": self._safe_args_preview(args), "animation": visual},
             )
         )
 

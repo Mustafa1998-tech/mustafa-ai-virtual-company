@@ -84,6 +84,13 @@ const STATUS_LABEL: Record<string, string> = {
   break: "استراحة",
   working: "يعمل",
   error: "خطأ",
+  coding: "يبرمج",
+  testing: "يختبر",
+  reviewing: "يراجع",
+  planning: "يخطط",
+  handoff: "يسلّم عملاً",
+  coffee: "استراحة",
+  celebrate: "أنهى العمل",
 };
 
 const TASK_STATUS: Record<string, { label: string; tone: string }> = {

@@ -1,10 +1,44 @@
 import "./styles.css";
 import { icons } from "./components/icons";
+import type { AvatarMode } from "./office3d/HumanAvatar";
 import { OfficeScene } from "./office3d/OfficeScene";
 import { api } from "./services/api";
 import { LiveSocket } from "./services/socket";
 import type { LiveEvent, Snapshot } from "./types";
 import { UiShell } from "./ui/shell";
+
+/**
+ * Which pose an employee shows while a real tool is running. The tool name
+ * comes from the backend event, so the pose always reflects actual work.
+ */
+const TOOL_MODE: Record<string, AvatarMode> = {
+  write_file: "coding",
+  read_file: "reviewing",
+  list_files: "reviewing",
+  run_tests: "testing",
+  http_check: "testing",
+  send_message: "talking",
+  request_approval: "talking",
+};
+
+declare global {
+  interface Window {
+    __office?: {
+      ready: () => boolean;
+      avatars: () => Array<{
+        id: string;
+        mode: string;
+        x: number;
+        z: number;
+        seated: boolean;
+        path: number;
+      }>;
+      focus: (id: string) => void;
+      handoff: (from: string, to: string) => void;
+      resetCamera: () => void;
+    };
+  }
+}
 
 const canvas = document.getElementById("office-canvas") as HTMLCanvasElement;
 const labelsLayer = document.getElementById("labels-layer") as HTMLElement;
@@ -74,16 +108,23 @@ function scheduleRefresh(delay = 350): void {
 
 function handleEvent(event: LiveEvent): void {
   shell.notifyEvent(event);
+  const data = (event.data ?? {}) as Record<string, unknown>;
   if (event.employee_id) {
     const id = event.employee_id;
     if (event.type === "agent.task_started") scene.flash(id, "thinking", 3.2);
     else if (event.type === "agent.thinking") scene.flash(id, "thinking", 2.8);
-    else if (event.type === "agent.tool_executing") scene.flash(id, "typing", 3.6);
-    else if (event.type === "agent.message_sent") scene.flash(id, "talking", 3.2);
-    else if (event.type === "agent.task_assigned") scene.flash(id, "talking", 2.4);
-    else if (event.type === "agent.approval_requested") scene.flash(id, "thinking", 3.4);
+    else if (event.type === "agent.tool_executing") {
+      const tool = String(data.tool ?? "");
+      scene.flash(id, TOOL_MODE[tool] ?? "thinking", 3.6);
+    } else if (event.type === "agent.message_sent") scene.flash(id, "talking", 3.2);
+    else if (event.type === "agent.task_assigned") {
+      // A real delegation: the sender walks over to the new owner's desk.
+      const from = String(data.from ?? "");
+      if (from) scene.handoff(from, id, 8);
+      scene.flash(id, "waiting", 2.5);
+    } else if (event.type === "agent.approval_requested") scene.flash(id, "thinking", 3.4);
     else if (event.type === "agent.task_completed") scene.flash(id, "celebrate", 5.5);
-    else if (event.type === "agent.task_failed") scene.flash(id, "idleSit", 1);
+    else if (event.type === "agent.task_failed") scene.flash(id, "error", 4.5);
   }
   scheduleRefresh();
 }
@@ -146,6 +187,15 @@ async function boot(): Promise<void> {
   }
 
   initialised = true;
+  // Read-only inspection hook for the acceptance tests. It exposes live
+  // character state derived from the real snapshot/events, nothing synthetic.
+  window.__office = {
+    ready: () => initialised,
+    avatars: () => scene.avatarDebug(),
+    focus: (id: string) => scene.focus(id),
+    handoff: (from: string, to: string) => scene.handoff(from, to, 6),
+    resetCamera: () => scene.resetCamera(),
+  };
   const socket = new LiveSocket({
     onSnapshot: (next) => applySnapshot(next),
     onEvent: handleEvent,

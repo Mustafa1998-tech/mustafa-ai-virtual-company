@@ -15,11 +15,18 @@ export type AnimationState =
   | "idle"
   | "walking"
   | "thinking"
+  | "planning"
   | "typing"
+  | "coding"
+  | "testing"
+  | "reviewing"
   | "talking"
   | "meeting"
   | "coffee"
   | "celebrate"
+  | "waiting"
+  | "error"
+  | "handoff"
   | "offline";
 
 export interface Employee {

@@ -33,14 +33,37 @@ const LABEL_OFFSETS: Record<string, [number, number]> = {
   "qa-engineer": [-12, -8],
 };
 
+const FINE_STATES = new Set([
+  "coding",
+  "testing",
+  "reviewing",
+  "planning",
+  "typing",
+  "thinking",
+  "talking",
+  "handoff",
+  "meeting",
+  "coffee",
+  "celebrate",
+  "waiting",
+  "error",
+]);
+
+function effectiveVisualState(employee: Employee): string {
+  return FINE_STATES.has(employee.animation_state) ? employee.animation_state : employee.status;
+}
+
 function statusTone(status: string, online: boolean): string {
   if (!online) return "offline";
   if (status === "break") return "break";
   if (status === "waiting") return "waiting";
   if (status === "error") return "error";
   if (status === "meeting") return "meeting";
-  if (status === "thinking") return "thinking";
-  if (status === "talking") return "talking";
+  if (status === "thinking" || status === "reviewing" || status === "planning") return "thinking";
+  if (status === "talking" || status === "handoff") return "talking";
+  if (status === "coding" || status === "testing" || status === "typing" || status === "working") {
+    return "online";
+  }
   return "online";
 }
 
@@ -230,7 +253,7 @@ export class OfficeScene {
       }
       entry.name.textContent = employee.name;
       entry.role.textContent = `(${employee.title_en})`;
-      entry.element.dataset.status = statusTone(employee.status, employee.online);
+      entry.element.dataset.status = statusTone(effectiveVisualState(employee), employee.online);
       entry.element.classList.toggle("is-offline", !employee.online);
       entry.element.title = `${employee.title} — ${employee.model}`;
     }
@@ -239,6 +262,16 @@ export class OfficeScene {
 
   flash(id: string, mode: AvatarMode, seconds = 3.5): void {
     this.avatars.flash(id, mode, seconds);
+  }
+
+  /** Real A2A handoff: walk to the colleague's desk, talk, then return. */
+  handoff(fromId: string, toId: string, seconds = 8): void {
+    this.avatars.visit(fromId, toId, seconds);
+  }
+
+  /** Read-only snapshot of live character state, used by the E2E test. */
+  avatarDebug(): Array<{ id: string; mode: string; x: number; z: number; seated: boolean; path: number }> {
+    return this.avatars.debugState();
   }
 
   select(id: string | null): void {
@@ -381,6 +414,12 @@ export class OfficeScene {
 
   private tick(): void {
     const dt = Math.min(this.clock.getDelta(), 0.05);
+    // When the tab is hidden there is nothing to show; skip all character and
+    // camera work so a backgrounded office does not burn CPU/GPU.
+    if (document.visibilityState === "hidden") {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
     this.frame += 1;
     this.avatars.update(dt);
     this.controls.update();
