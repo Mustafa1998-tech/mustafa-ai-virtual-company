@@ -462,6 +462,10 @@ class AgentRunner:
         wrote_file = False
         tests_ok = False
         delegated = False
+        last_say = ""
+        blocked_tools = 0
+        origin = self._origin_message(task, employee.id)
+        direct_answer = origin is not None and not self._message_requires_action(origin.content)
         max_steps = int(self.company.setting("max_steps", AGENT_MAX_STEPS))
 
         for step in range(max_steps):
@@ -508,6 +512,7 @@ class AgentRunner:
             say = str(data.get("say") or "").strip()
 
             if say:
+                last_say = say
                 await self.company.publish(
                     event(
                         "agent.message_sent",
@@ -529,6 +534,23 @@ class AgentRunner:
                 tool_results.append(
                     "لم تحدد أداة صالحة في action.tool. أعد JSON يتضمن action.tool وargs، ولا تُنهِ المهمة دون تنفيذ."
                 )
+                continue
+
+            if direct_answer and tool_name in {
+                "send_message",
+                "write_file",
+                "delegate_task",
+                "run_tests",
+                "http_check",
+                "request_approval",
+            }:
+                blocked_tools += 1
+                tool_results.append(
+                    "هذه رسالة سؤال مباشرة من المرسل؛ لا تنفّذ أدوات ولا ترسل رسائل. "
+                    "أعد finish_task الآن واجعل summary هو الرد النهائي الواضح على السؤال."
+                )
+                if blocked_tools >= 2:
+                    break
                 continue
 
             outcome = await self._execute_tool(
@@ -569,6 +591,8 @@ class AgentRunner:
             wrote_file=wrote_file,
             tests_ok=tests_ok,
             delegated=delegated,
+            origin=origin,
+            last_say=last_say,
         )
 
     def _salvage(
@@ -580,8 +604,21 @@ class AgentRunner:
         wrote_file: bool,
         tests_ok: bool,
         delegated: bool,
+        origin: Message | None = None,
+        last_say: str = "",
     ) -> ToolOutcome:
         joined = "\n".join(tool_results)
+        if origin is not None and last_say.strip():
+            return ToolOutcome(
+                finished=True,
+                text="salvaged",
+                final={
+                    "summary": last_say.strip()[:6000],
+                    "deliverables": [],
+                    "verification": "رد مباشر مسجل على الرسالة الواردة.",
+                    "tool_results": tool_results[-3:],
+                },
+            )
         files = sorted(set(re.findall(r"write_file: تمت كتابة ([^\s(]+)", joined)))[:10]
         if delegated:
             return ToolOutcome(
@@ -951,6 +988,17 @@ class AgentRunner:
         content = str(args.get("content") or "").strip()
         if not content:
             return "send_message يتطلب content"
+        origin = self._origin_message(task, employee.id)
+        if origin is not None and raw.strip().lower() in {
+            "ceo",
+            "mustafa",
+            "المدير التنفيذي",
+            "الرئيس التنفيذي",
+        }:
+            return (
+                "الرد على CEO يتم تلقائياً عبر finish_task، ولا يحتاج send_message. "
+                "أعد finish_task واجعل summary هو الرد النهائي."
+            )
         with SessionLocal() as db:
             recipient = resolve_assignee(db, raw)
         if recipient is None:
@@ -958,6 +1006,20 @@ class AgentRunner:
         if recipient.id == employee.id:
             return "لا يمكن إرسال رسالة إلى النفس."
         with SessionLocal() as db:
+            duplicate = db.scalars(
+                select(Message)
+                .where(
+                    Message.task_id == task.id,
+                    Message.sender_id == employee.id,
+                    Message.recipient_id == recipient.id,
+                )
+                .limit(1)
+            ).first()
+            if duplicate is not None:
+                return (
+                    f"سبق إرسال رسالة إلى {recipient.name} في هذه المهمة. "
+                    "لا تكرر الرسائل؛ أنهِ المهمة الآن عبر finish_task."
+                )
             db.add(
                 Message(
                     sender_id=employee.id,
@@ -1217,7 +1279,12 @@ class AgentRunner:
             ).first()
             if already is not None:
                 return
-            header = "تم تنفيذ المطلوب." if ok else "تعذر إكمال المهمة."
+            if not ok:
+                header = "تعذر إكمال المهمة."
+            elif self._message_requires_action(origin.content):
+                header = "تم تنفيذ المطلوب."
+            else:
+                header = "رد على رسالتك."
             body = f"{header}\n{summary}".strip()
             if detail:
                 body = f"{body}\n{detail}".strip()

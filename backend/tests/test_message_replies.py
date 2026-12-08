@@ -88,7 +88,8 @@ def test_completing_a_ceo_message_writes_a_real_reply() -> None:
         assert reply.recipient_id == "ceo"
         assert reply.message_type == "reply"
         assert reply.parent_message_id is not None
-        assert "تم تنفيذ المطلوب" in reply.content
+        assert "رد على رسالتك" in reply.content
+        assert "خطأ في مسار الملف" in reply.content
 
 
 def test_failed_message_task_replies_with_the_failure_reason() -> None:
@@ -143,6 +144,94 @@ def test_action_message_requires_evidence_before_finishing() -> None:
             task, employee, set(), ["write_file: تمت كتابة fix.py"]
         )
         assert accepted == ""
+
+
+def test_direct_question_salvage_uses_the_agent_answer() -> None:
+    with client():
+        task_id, _, _ = _make_message_task("ceo", "developer", "ما دورك في الشركة؟")
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+        origin = runner._origin_message(task, employee.id)
+        outcome = runner._salvage(
+            employee=employee,
+            allowed=set(),
+            tool_results=[],
+            wrote_file=False,
+            tests_ok=False,
+            delegated=False,
+            origin=origin,
+            last_say="اسمي مهندس البرمجيات وأعمل على تطوير واجهات API.",
+        )
+        assert outcome.finished is True
+        assert "مهندس البرمجيات" in outcome.final["summary"]
+
+
+def test_reply_to_ceo_is_redirected_to_finish_task() -> None:
+    with client():
+        task_id, _, _ = _make_message_task("ceo", "developer", "ما اسمك؟")
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+
+        async def scenario() -> str:
+            return await runner._send_message(
+                task, employee, {"to": "ceo", "content": "اسمي مهندس البرمجيات."}
+            )
+
+        text = asyncio.run(scenario())
+        assert "finish_task" in text
+
+
+def test_agent_loop_answers_direct_question_and_replies_without_tools() -> None:
+    """Regression: the loop must resolve the origin message and answer it."""
+    with client():
+        task_id, message_id, conversation_id = _make_message_task(
+            "ceo", "developer", "ما اسمك وما دورك في الشركة؟ أجب باختصار."
+        )
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+        answer = "اسمي مهندس البرمجيات وأطوّر واجهات API وأصلح الأعطال."
+
+        calls = {"count": 0}
+
+        async def fake_model(**_kwargs):
+            calls["count"] += 1
+            return {
+                "say": answer,
+                "action": {"tool": "finish_task", "args": {"summary": answer}},
+            }
+
+        runner._call_model = fake_model  # type: ignore[method-assign]
+
+        async def scenario() -> None:
+            try:
+                await runner._run_agent(task, employee)
+            finally:
+                del runner._call_model  # restore the real method
+                await _stop_reset_timers()
+
+        asyncio.run(scenario())
+
+        with SessionLocal() as db:
+            stored = db.get(Task, task_id)
+            assert stored is not None
+            assert stored.status == "completed", stored.error
+            assert answer in (stored.result or "")
+            reply = (
+                db.query(Message)
+                .filter(
+                    Message.conversation_id == conversation_id,
+                    Message.sender_id == "developer",
+                )
+                .one()
+            )
+        assert reply.recipient_id == "ceo"
+        assert reply.message_type == "reply"
+        assert reply.parent_message_id == message_id
+        assert answer in reply.content
+        assert calls["count"] >= 1
 
 
 def test_delegated_task_replies_to_the_requesting_colleague_once() -> None:
