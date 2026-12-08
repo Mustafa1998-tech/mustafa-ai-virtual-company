@@ -6,6 +6,9 @@ import type {
   Employee,
   EmployeeDetail,
   Meeting,
+  Conversation,
+  ConversationMessage,
+  Presentation,
   OllamaModel,
   PendingAction,
   ReportData,
@@ -81,7 +84,7 @@ export const api = {
       `/api/employees/${encodeURIComponent(id)}/skills/${encodeURIComponent(skillId)}`,
       { method: "DELETE" },
     ),
-  sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string; conversation_id?: string; message_type?: string; idempotency_key?: string }) =>
+  sendMessage: (payload: { recipient_id: string; content: string; sender_id?: string; conversation_id?: string; message_type?: string; idempotency_key?: string; parent_message_id?: string }) =>
     request<{ id: string; task_id: string }>("/api/messages", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -161,6 +164,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  conversations: (activeOnly = false) =>
+    request<{ conversations: Conversation[] }>(`/api/conversations${query({ active_only: activeOnly })}`),
+  startConversation: (payload: {
+    kind: Conversation["kind"];
+    topic?: string;
+    context?: string;
+    participants: string[];
+    started_by?: string;
+    task_id?: string | null;
+    project_ref?: string;
+    max_turns?: number;
+  }) => request<Conversation>("/api/conversations", { method: "POST", body: JSON.stringify(payload) }),
+  conversation: (id: string) => request<Conversation>(`/api/conversations/${encodeURIComponent(id)}`),
+  addConversationMessage: (id: string, payload: { speaker_id: string; content: string; kind?: "text" | "system"; meta?: Record<string, unknown> }) =>
+    request<ConversationMessage>(`/api/conversations/${encodeURIComponent(id)}/messages`, { method: "POST", body: JSON.stringify(payload) }),
+  endConversation: (id: string, reason = "completed") =>
+    request<Conversation>(`/api/conversations/${encodeURIComponent(id)}/end`, { method: "POST", body: JSON.stringify({ reason }) }),
+  presentations: (status?: string) => request<{ presentations: Presentation[] }>(`/api/presentations${query({ status: status || null })}`),
+  createPresentation: (payload: Partial<Presentation> & { title: string; presenter_employee_id: string }) =>
+    request<Presentation>("/api/presentations", { method: "POST", body: JSON.stringify(payload) }),
+  updatePresentation: (id: string, payload: Partial<Presentation>) =>
+    request<Presentation>(`/api/presentations/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  presentationAction: (id: string, action: "schedule" | "ready" | "start" | "cancel" | "complete", payload: Record<string, unknown> = {}) =>
+    request<Presentation>(`/api/presentations/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify(payload) }),
+  presentationSlide: (id: string, slide_index: number) =>
+    request<Presentation>(`/api/presentations/${encodeURIComponent(id)}/slide`, { method: "POST", body: JSON.stringify({ slide_index }) }),
   reports: (params: { start?: string; end?: string; employee_id?: string } = {}) =>
     request<ReportData>(`/api/reports${query(params)}`),
   reportsCsvUrl: (params: { start?: string; end?: string; employee_id?: string } = {}) =>

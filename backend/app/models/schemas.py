@@ -129,3 +129,67 @@ class HireEmployeeRequest(BaseModel):
     description: str = ""
     permissions: list[str] = Field(default_factory=list)
     skills: list[SkillInput] = Field(default_factory=list)
+
+
+class ConversationStart(BaseModel):
+    kind: str = Field(default="ambient", pattern=r"^(ambient|work_discussion|meeting|direct|manager_announcement|emergency_alert)$")
+    topic: str = Field(default="", max_length=240)
+    context: str = Field(default="", max_length=4000)
+    participants: list[str] = Field(default_factory=list)
+    started_by: str = Field(default="system", max_length=40)
+    task_id: str | None = Field(default=None, max_length=40)
+    project_ref: str = Field(default="", max_length=120)
+    max_turns: int = Field(default=8, ge=2, le=20)
+
+
+class ConversationMessageCreate(BaseModel):
+    speaker_id: str = Field(min_length=1, max_length=40)
+    content: str = Field(min_length=1, max_length=2000)
+    kind: str = Field(default="text", pattern=r"^(text|system)$")
+    meta: dict[str, object] = Field(default_factory=dict)
+
+
+class ConversationEnd(BaseModel):
+    reason: str = Field(default="completed", max_length=120)
+
+
+class PresentationSlide(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    content: str = Field(default="", max_length=4000)
+    url: str = Field(default="", max_length=1000)
+    notes: str = Field(default="", max_length=2000)
+
+
+class PresentationCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=240)
+    project_name: str = Field(default="", max_length=240)
+    presenter_employee_id: str = Field(min_length=1, max_length=40)
+    requested_by: str = Field(default="ceo", max_length=40)
+    audience: list[str] = Field(default_factory=list)
+    app_url: str = Field(default="", max_length=1000)
+    summary: str = Field(default="", max_length=4000)
+    objective: str = Field(default="", max_length=2000)
+    slides: list[PresentationSlide] = Field(default_factory=list)
+    linked_task_id: str | None = Field(default=None, max_length=40)
+    qa_status: str = Field(default="pending", pattern=r"^(pending|passed|failed|not_required)$")
+    qa_notes: str = Field(default="", max_length=4000)
+
+
+class PresentationUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=3, max_length=240)
+    project_name: str | None = Field(default=None, max_length=240)
+    presenter_employee_id: str | None = Field(default=None, max_length=40)
+    audience: list[str] | None = None
+    app_url: str | None = Field(default=None, max_length=1000)
+    summary: str | None = Field(default=None, max_length=4000)
+    objective: str | None = Field(default=None, max_length=2000)
+    slides: list[PresentationSlide] | None = None
+    qa_status: str | None = Field(default=None, pattern=r"^(pending|passed|failed|not_required)$")
+    qa_notes: str | None = Field(default=None, max_length=4000)
+    scheduled_at: str | None = None
+
+
+class PresentationAction(BaseModel):
+    note: str = Field(default="", max_length=4000)
+    decision: str | None = Field(default=None, pattern=r"^(approved|changes_requested|rejected|pending)$")
+    slide_index: int | None = Field(default=None, ge=0, le=200)

@@ -30,6 +30,11 @@ function setProgress(value: number, note: string): void {
 }
 
 function handleSelect(id: string | null): void {
+  if (id === "__showcase__") {
+    scene.select(null);
+    void shell.openShowcase();
+    return;
+  }
   selectedId = id;
   scene.select(id);
   if (!id) {

@@ -136,6 +136,9 @@ class AgentRunner:
         )
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._reset_timers: set[asyncio.Task[Any]] = set()
+        from app.agents.harness.runtime import AgentHarness
+
+        self.harness = AgentHarness(self)
 
     async def set_concurrency(self, limit: int) -> None:
         await self.limiter.set_limit(limit)
@@ -267,6 +270,20 @@ class AgentRunner:
                 lines.append("آخر رسائل العمل:")
                 for message in messages:
                     lines.append(f"- {message.sender_id} → {message.recipient_id}: {message.content[:260]}")
+            origin = db.scalars(
+                select(Message)
+                .where(Message.task_id == task.id, Message.sender_id != employee.id)
+                .order_by(Message.created_at)
+                .limit(1)
+            ).first()
+            if origin is not None:
+                lines.append("")
+                lines.append(f"هذه المهمة رسالة مباشرة واردة من {origin.sender_id}.")
+                lines.append(f"نص الرسالة: {origin.content[:1200]}")
+                lines.append(
+                    "الرد النهائي على المرسل يجب أن يكون ملخصاً واضحاً عبر finish_task. "
+                    "إذا طلبت الرسالة تنفيذاً أو إصلاحاً، نفّذ الأدوات الفعلية أولاً ولا تدّعِ إنجازاً بلا دليل."
+                )
             if tool_rows:
                 lines.append("")
                 lines.append("آخر أدوات نُفّذت فعلياً في هذه المهمة أو مهامها الفرعية:")
@@ -420,20 +437,23 @@ class AgentRunner:
             )
             await asyncio.sleep(0.9)
             await self.company.set_state(employee.id, status="thinking", animation="thinking")
+            await self.harness.run(task, employee)
 
-            try:
-                outcome = await self._agent_loop(task, employee)
-                await self._complete(task, employee, outcome.final)
-            except ApprovalPending as exc:
-                await self._pause_for_approval(task, employee, exc)
-            except asyncio.CancelledError:
-                raise
-            except (AgentFailure, OllamaError, ValueError) as exc:
-                logger.warning("Task %s failed: %s", task_id, exc)
-                await self._fail(task, str(exc))
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.exception("Unexpected task failure")
-                await self._fail(task, f"خطأ غير متوقع: {exc}")
+    async def _run_agent(self, task: Task, employee: Employee) -> None:
+        """Execute one loaded task (Harness seam, behavior-preserving)."""
+        try:
+            outcome = await self._agent_loop(task, employee)
+            await self._complete(task, employee, outcome.final)
+        except ApprovalPending as exc:
+            await self._pause_for_approval(task, employee, exc)
+        except asyncio.CancelledError:
+            raise
+        except (AgentFailure, OllamaError, ValueError) as exc:
+            logger.warning("Task %s failed: %s", task.id, exc)
+            await self._fail(task, str(exc))
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("Unexpected task failure")
+            await self._fail(task, f"خطأ غير متوقع: {exc}")
 
     async def _agent_loop(self, task: Task, employee: Employee) -> ToolOutcome:
         context_block = self._context_block(task, employee)
@@ -499,7 +519,7 @@ class AgentRunner:
                 )
 
             if tool_name == "finish_task":
-                violation = self._validate_finish(employee, allowed, tool_results)
+                violation = self._validate_finish(task, employee, allowed, tool_results)
                 if violation:
                     tool_results.append(f"finish_task مرفوض: {violation}")
                     continue
@@ -620,8 +640,49 @@ class AgentRunner:
         }
 
     @staticmethod
-    def _validate_finish(employee: Employee, allowed: set[str], tool_results: list[str]) -> str:
+    def _origin_message(task: Task, employee_id: str) -> Message | None:
+        """Return the incoming message that created this task, if any.
+
+        A task can originate from a CEO/colleague message or from a delegated
+        handoff. In both cases the assignee must answer the sender when done.
+        """
+        with SessionLocal() as db:
+            return db.scalars(
+                select(Message)
+                .where(Message.task_id == task.id, Message.sender_id != employee_id)
+                .order_by(Message.created_at)
+                .limit(1)
+            ).first()
+
+    @staticmethod
+    def _message_requires_action(content: str) -> bool:
+        lowered = (content or "").lower()
+        hints = (
+            "أصلح", "اصلح", "نفّذ", "نفذ", "أنشئ", "انشئ", "عدّل", "عدل",
+            "راجع", "اختبر", "اكتب", "شغّل", "شغل", "أضف", "اضف", "احذف",
+            "fix", "implement", "create", "update", "review", "test", "write",
+            "run", "build", "deploy",
+        )
+        return any(hint in lowered for hint in hints)
+
+    def _validate_finish(
+        self, task: Task, employee: Employee, allowed: set[str], tool_results: list[str]
+    ) -> str:
         joined = "\n".join(tool_results)
+        origin = self._origin_message(task, employee.id)
+        if origin is not None:
+            # Direct message / handoff: a clear answer is the deliverable.
+            if self._message_requires_action(origin.content):
+                non_work = ("send_message:", "finish_task", "delegate_task:")
+                did_real_work = any(
+                    ":" in row and not row.startswith(non_work) for row in tool_results
+                )
+                if not did_real_work and "delegate_task:" not in joined:
+                    return (
+                        "الرسالة تطلب تنفيذاً فعلياً؛ نفّذ أداة حقيقية أو أحِل مهمة "
+                        "ثم أنهِ المهمة بملخص يوضح ما تم."
+                    )
+            return ""
         if employee.id in {"ceo-assistant", "cto"}:
             if "delegate_task" not in joined:
                 return "هذا الدور القيادي يجب أن يُحيل مهمة واحدة على الأقل قبل الإغلاق."
@@ -1132,6 +1193,66 @@ class AgentRunner:
         return True
 
     # ------------------------------------------------------------------ terminal
+    async def _post_reply(
+        self, task: Task, employee: Employee, *, ok: bool, summary: str, detail: str = ""
+    ) -> None:
+        """Answer the message/handoff that created this task.
+
+        This is the real A2A result-sharing path: when a colleague or the CEO
+        sends a message, the assignee's final result is written back into the
+        same conversation thread so it is visible and auditable.
+        """
+        origin = self._origin_message(task, employee.id)
+        if origin is None:
+            return
+        with SessionLocal() as db:
+            already = db.scalars(
+                select(Message)
+                .where(
+                    Message.task_id == task.id,
+                    Message.sender_id == employee.id,
+                    Message.recipient_id == origin.sender_id,
+                )
+                .limit(1)
+            ).first()
+            if already is not None:
+                return
+            header = "تم تنفيذ المطلوب." if ok else "تعذر إكمال المهمة."
+            body = f"{header}\n{summary}".strip()
+            if detail:
+                body = f"{body}\n{detail}".strip()
+            reply = Message(
+                sender_id=employee.id,
+                recipient_id=origin.sender_id,
+                task_id=task.id,
+                content=body[:4000],
+                conversation_id=origin.conversation_id,
+                message_type="reply" if ok else "failure",
+                hop_count=min(int(origin.hop_count or 0) + 1, 8),
+                parent_message_id=origin.id,
+            )
+            db.add(reply)
+            db.commit()
+            db.refresh(reply)
+            reply_id = reply.id
+            recipient = origin.sender_id
+            conversation_id = reply.conversation_id
+        await self.company.publish(
+            event(
+                "agent.message_sent",
+                employee_id=employee.id,
+                task_id=task.id,
+                message=body[:500],
+                data={
+                    "to": recipient,
+                    "reply": True,
+                    "message_id": reply_id,
+                    "conversation_id": conversation_id,
+                    "animation": "talking",
+                },
+            )
+        )
+
     async def _complete(self, task: Task, employee: Employee, final: dict[str, Any]) -> None:
         summary = str(final.get("summary") or "").strip()
         deliverables = final.get("deliverables") or []
@@ -1171,6 +1292,14 @@ class AgentRunner:
                 },
             )
         )
+        detail_parts = []
+        if deliverables:
+            detail_parts.append("المخرجات: " + "، ".join(str(item) for item in deliverables[:6]))
+        if verification:
+            detail_parts.append("التحقق: " + verification)
+        await self._post_reply(
+            task, employee, ok=True, summary=summary, detail="\n".join(detail_parts)
+        )
         await self._schedule_animation_reset(employee.id, "celebrate", 4.5)
 
     async def _fail(self, task: Task, error: str) -> None:
@@ -1196,6 +1325,14 @@ class AgentRunner:
                     data={"error": error, "animation": "idle"},
                 )
             )
+            if emp is not None:
+                await self._post_reply(
+                    task,
+                    emp,
+                    ok=False,
+                    summary=f"لم تُكتمل المهمة: {task.title}",
+                    detail=f"السبب: {error[:1500]}",
+                )
 
     async def _schedule_animation_reset(self, employee_id: str, expected: str, delay: float) -> None:
         async def reset() -> None:

@@ -31,6 +31,8 @@ from app.database.models import (
 )
 from app.events.bus import bus, event
 from app.services.ollama import OllamaError, ollama
+from app.services.conversations import ConversationEngine
+from app.services.presentations import PresentationService
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reports_limit": 200,
     "auto_recover": True,
     "run_tests_requires_approval": False,
+    # Virtual Office Voice / conversations (Phase 1 text engine defaults)
+    "conversations_ambient_enabled": True,
+    "conversations_ambient_level": "medium",   # low|medium|high
+    "conversations_spatial_range": 8,            # meters (future spatial audio)
+    "conversations_dialogue_style": "mixed",    # natural|professional|mixed
+    "conversations_language": "mixed",          # ar|en|mixed
+    "conversations_mode": "event-driven",       # event-driven only
+    "voice_enabled": False,                      # TTS/STT disabled until Phase 2+
 }
 
 SETTING_LIMITS: dict[str, tuple[float, float]] = {
@@ -52,6 +62,14 @@ SETTING_LIMITS: dict[str, tuple[float, float]] = {
     "num_ctx": (1024, 65536),
     "max_concurrency": (1, 8),
     "reports_limit": (20, 1000),
+    "conversations_spatial_range": (2, 30),
+}
+
+SETTING_ENUMS: dict[str, set[str]] = {
+    "conversations_ambient_level": {"low", "medium", "high"},
+    "conversations_dialogue_style": {"natural", "professional", "mixed"},
+    "conversations_language": {"ar", "en", "mixed"},
+    "conversations_mode": {"event-driven"},
 }
 
 
@@ -68,6 +86,8 @@ class Company:
         self._models: list[dict[str, Any]] = []
         self._settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self.runner = None  # set in init to avoid circular import
+        self.conversations = ConversationEngine(publish=self.publish)
+        self.presentations = PresentationService(publish=self.publish)
 
     # ------------------------------------------------------------------ setup
     async def init(self) -> None:
@@ -184,10 +204,15 @@ class Company:
 
     @staticmethod
     def _coerce_setting(key: str, value: Any) -> Any:
-        if key in {"auto_recover", "run_tests_requires_approval"}:
+        if key in {"auto_recover", "run_tests_requires_approval", "conversations_ambient_enabled", "voice_enabled"}:
             if isinstance(value, str):
                 return value.strip().lower() in {"1", "true", "yes", "on"}
             return bool(value)
+        if key in SETTING_ENUMS:
+            raw = str(value).strip().lower()
+            if raw not in SETTING_ENUMS[key]:
+                raise ValueError(f"invalid value for {key}")
+            return raw
         lowest, highest = SETTING_LIMITS[key]
         number = float(value)
         if key == "temperature":
@@ -804,6 +829,15 @@ class Company:
                 for m in meetings
             ]
 
+        try:
+            conversation_dtos = self.conversations.list_conversations(active_only=False, limit=20)
+        except Exception:
+            conversation_dtos = []
+        try:
+            presentation_dtos = self.presentations.list(limit=30)
+        except Exception:
+            presentation_dtos = []
+
         return {
             "employees": employee_dtos,
             "tasks": task_dtos,
@@ -811,6 +845,8 @@ class Company:
             "activities": activity_dtos,
             "messages": message_dtos,
             "meetings": meeting_dtos,
+            "conversations": conversation_dtos,
+            "presentations": presentation_dtos,
             "settings": self.get_settings(),
             "stats": {
                 "total_employees": len(employees),

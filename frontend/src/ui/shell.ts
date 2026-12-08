@@ -18,7 +18,7 @@ import type {
 } from "../types";
 import { icons } from "../components/icons";
 
-type PageTab = "office" | "employees" | "dashboard" | "reports" | "meetings" | "audit" | "settings";
+type PageTab = "office" | "employees" | "dashboard" | "reports" | "meetings" | "showcase" | "audit" | "settings";
 
 interface TaskDetail extends Task {
   pending_action?: { tool?: string; args?: Record<string, unknown> };
@@ -66,6 +66,7 @@ const NAV_ITEMS: Array<{ tab: PageTab; label: string; icon: string }> = [
   { tab: "dashboard", label: "لوحة التحكم", icon: icons.navGrid },
   { tab: "employees", label: "الموظفون", icon: icons.users },
   { tab: "meetings", label: "الاجتماعات", icon: icons.message },
+  { tab: "showcase", label: "شاشة العرض", icon: icons.play },
   { tab: "reports", label: "التقارير", icon: icons.navChart },
   { tab: "audit", label: "التدقيق", icon: icons.shield },
   { tab: "settings", label: "إعدادات", icon: icons.navGear },
@@ -197,6 +198,8 @@ export class UiShell {
   private meetingsCache: Meeting[] = [];
   private lastToastMessage = "";
   private lastToastAt = 0;
+  private drawerDraft = "";
+  private drawerRefreshTimer: number | null = null;
 
   constructor(root: HTMLElement, overlay: HTMLElement, private readonly callbacks: ShellCallbacks) {
     this.root = root;
@@ -655,6 +658,7 @@ export class UiShell {
     else if (tab === "dashboard") this.openDashboard();
     else if (tab === "reports") void this.openReports();
     else if (tab === "meetings") void this.openMeetings();
+    else if (tab === "showcase") void this.openShowcase();
     else if (tab === "audit") void this.openAudit();
     else void this.openSettings();
   }
@@ -1158,6 +1162,225 @@ export class UiShell {
     const total = report.totals.completed + report.totals.failed;
     if (total === 0) return "—";
     return String(Math.round((report.totals.completed / total) * 100));
+  }
+
+  async openShowcase(): Promise<void> {
+    let presentations: any[] = [];
+    try {
+      const res = await api.presentations();
+      presentations = res.presentations || [];
+    } catch {
+      presentations = (this.state?.presentations as any[]) || [];
+    }
+    const employees = this.state?.employees || [];
+    const empName = (id: string) => employees.find((e) => e.id === id)?.name || id;
+    const active = presentations.find((p) => p.status === "in_progress") || presentations.find((p) => p.status === "ready") || presentations[0];
+    const statusLabel: Record<string, string> = {
+      draft: "مسودة", scheduled: "مجدول", ready: "جاهز", in_progress: "قيد العرض", completed: "مكتمل", failed: "فشل", cancelled: "ملغى", awaiting_approval: "بانتظار الاعتماد"
+    };
+    const qaLabel: Record<string, string> = { pending: "بانتظار QA", passed: "اجتاز QA", failed: "فشل QA", not_required: "غير مطلوب" };
+    const decisionLabel: Record<string, string> = { pending: "بانتظار القرار", approved: "معتمد", changes_requested: "مطلوب تعديلات", rejected: "مرفوض" };
+
+    const list = presentations.map((p) => `
+      <button class="task-row" data-action="showcase-open" data-id="${esc(p.id)}" style="width:100%;text-align:right">
+        <div class="task-row-main">
+          <div class="task-row-title">${esc(p.title)}</div>
+          <div class="task-row-meta">${esc(empName(p.presenter_employee_id))} • ${esc(statusLabel[p.status] || p.status)}</div>
+        </div>
+        <span class="pill ${p.status === 'in_progress' ? 'green' : p.status === 'completed' ? 'blue' : 'amber'}">${esc(statusLabel[p.status] || p.status)}</span>
+      </button>`).join("");
+
+    const renderActive = (p: any) => {
+      if (!p) return `<div class="empty-line">لا توجد عروض بعد. أنشئ عرضاً جديداً.</div>`;
+      const slides = Array.isArray(p.slides) ? p.slides : [];
+      const idx = Math.max(0, Math.min(Number(p.current_slide || 0), Math.max(0, slides.length - 1)));
+      const slide = slides[idx] || null;
+      const appUrl = (slide && slide.url) || p.app_url || "";
+      const safeUrl = /^https?:\/\//i.test(appUrl) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(appUrl) ? appUrl : "";
+      const slidesHtml = slides.map((s: any, i: number) => `
+        <button class="btn btn-ghost" data-action="showcase-slide" data-id="${esc(p.id)}" data-slide="${i}" style="justify-content:flex-start;${i===idx?'border-color:var(--green);':''}">
+          <span>${i + 1}. ${esc(s.title || "شريحة")}</span>
+        </button>`).join("");
+      return `
+        <div class="tv-showcase" style="display:grid;grid-template-columns:2fr 1fr;gap:16px;align-items:start">
+          <div>
+            <div style="background:#0b1a12;color:#eaf7f0;border-radius:16px;padding:12px 16px;margin-bottom:12px;display:flex;justify-content:space-between;gap:12px;align-items:center">
+              <div>
+                <div style="font-size:12px;opacity:.8">Mustafa AI Virtual Company • Company Showcase</div>
+                <div style="font-size:24px;font-weight:700">${esc(p.title)}</div>
+                <div style="font-size:13px;opacity:.85">${esc(p.project_name || "")} ${p.project_name ? "•" : ""} المقدم: ${esc(empName(p.presenter_employee_id))}</div>
+              </div>
+              <div style="text-align:left">
+                <div class="pill ${p.status==='in_progress'?'green':'amber'}">${esc(statusLabel[p.status] || p.status)}</div>
+                <div style="font-size:12px;margin-top:6px;opacity:.85">QA: ${esc(qaLabel[p.qa_status] || p.qa_status)}</div>
+              </div>
+            </div>
+            <div style="background:#111;border-radius:16px;overflow:hidden;min-height:420px;border:1px solid #26352d">
+              ${safeUrl ? `<iframe src="${esc(safeUrl)}" title="عرض التطبيق" style="width:100%;height:520px;border:0;background:#fff" sandbox="allow-forms allow-scripts allow-same-origin allow-popups"></iframe>`
+                : `<div style="height:420px;display:flex;align-items:center;justify-content:center;color:#d7e7de;padding:24px;text-align:center">
+                    <div><div style="font-size:20px;font-weight:700;margin-bottom:8px">لا يوجد رابط تطبيق صالح للعرض</div><div style="opacity:.8">أضف رابط http/https للتطبيق ليظهر هنا داخل شاشة العرض.</div></div>
+                  </div>`}
+            </div>
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-ghost" data-action="showcase-status" data-id="${esc(p.id)}" data-status="scheduled">جدولة</button>
+              <button class="btn btn-ghost" data-action="showcase-status" data-id="${esc(p.id)}" data-status="ready">جاهز</button>
+              <button class="btn btn-primary" data-action="showcase-status" data-id="${esc(p.id)}" data-status="start">بدء العرض</button>
+              <button class="btn btn-ghost" data-action="showcase-prev" data-id="${esc(p.id)}">السابق</button>
+              <button class="btn btn-ghost" data-action="showcase-next" data-id="${esc(p.id)}">التالي</button>
+              <button class="btn btn-ghost" data-action="showcase-complete" data-id="${esc(p.id)}" data-decision="approved">اعتماد</button>
+              <button class="btn btn-ghost" data-action="showcase-complete" data-id="${esc(p.id)}" data-decision="changes_requested">طلب تعديلات</button>
+              <button class="btn btn-ghost" data-action="showcase-complete" data-id="${esc(p.id)}" data-decision="rejected">رفض</button>
+              <button class="btn btn-ghost" data-action="showcase-status" data-id="${esc(p.id)}" data-status="cancel">إلغاء</button>
+            </div>
+            <div style="margin-top:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px">
+              <div style="font-weight:700;margin-bottom:6px">شرح الشاشة الحالية</div>
+              <div style="white-space:pre-wrap">${esc((slide && (slide.content || slide.notes)) || p.summary || "—")}</div>
+            </div>
+          </div>
+          <div>
+            <div class="panel" style="padding:12px;margin-bottom:12px">
+              <div style="font-weight:700;margin-bottom:8px">جدول الشرائح</div>
+              <div style="display:flex;flex-direction:column;gap:8px">${slidesHtml || `<div class="empty-line">لا توجد شرائح.</div>`}</div>
+            </div>
+            <div class="panel" style="padding:12px;margin-bottom:12px">
+              <div style="font-weight:700;margin-bottom:8px">معلومات العرض</div>
+              <div class="detail-kv"><span>النوع</span><strong>${esc(p.project_name || "عرض نشاط")}</strong></div>
+              <div class="detail-kv"><span>QA</span><strong>${esc(qaLabel[p.qa_status] || p.qa_status)}</strong></div>
+              <div class="detail-kv"><span>قرار CEO</span><strong>${esc(decisionLabel[p.ceo_decision] || p.ceo_decision)}</strong></div>
+              <div class="detail-kv"><span>الشريحة</span><strong>${slides.length ? (idx + 1) + " / " + slides.length : "—"}</strong></div>
+              <div style="margin-top:8px;white-space:pre-wrap;font-size:13px">${esc(p.qa_notes || "")}</div>
+            </div>
+            <div class="panel" style="padding:12px">
+              <div style="font-weight:700;margin-bottom:8px">ملاحظات CEO</div>
+              <textarea id="showcase-note" class="input" rows="5" style="width:100%" placeholder="اكتب ملاحظة أو سبب القرار...">${esc(p.ceo_notes || "")}</textarea>
+            </div>
+          </div>
+        </div>`;
+    };
+
+    const employeeOptions = employees.filter((e) => !e.archived).map((e) => `<option value="${esc(e.id)}">${esc(e.name)} — ${esc(e.title || "")}</option>`).join("");
+    this.openModal(`
+      <section class="dialog wide" data-page="showcase" style="max-width:1400px">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">شاشة العروض المركزية</h2>
+            <div class="dialog-sub">Company Showcase & Activity Wall — عرض أعمال الموظفين والأنظمة أمام الإدارة</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn-primary" data-action="showcase-new">${icons.plus}<span>عرض جديد</span></button>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+        </div>
+        <div class="dialog-body">
+          <div id="showcase-active">${renderActive(active)}</div>
+          <h3 class="section-title" style="margin-top:20px">سجل العروض</h3>
+          <div class="task-list">${list || `<div class="empty-line">لا يوجد سجل عروض.</div>`}</div>
+          <details style="margin-top:18px">
+            <summary class="btn btn-ghost" style="display:inline-flex">إنشاء عرض جديد</summary>
+            <form id="showcase-form" style="margin-top:12px;display:grid;gap:10px">
+              <label class="field"><span>عنوان العرض</span><input name="title" class="input" required /></label>
+              <label class="field"><span>اسم المشروع/النشاط</span><input name="project_name" class="input" /></label>
+              <label class="field"><span>المقدم</span><select name="presenter_employee_id" class="input">${employeeOptions}</select></label>
+              <label class="field"><span>رابط التطبيق (http/https)</span><input name="app_url" class="input" placeholder="https://..." /></label>
+              <label class="field"><span>الهدف</span><input name="objective" class="input" /></label>
+              <label class="field"><span>ملخص</span><textarea name="summary" class="input" rows="3"></textarea></label>
+              <label class="field"><span>حالة QA</span><select name="qa_status" class="input"><option value="pending">بانتظار QA</option><option value="passed">اجتاز QA</option><option value="failed">فشل QA</option><option value="not_required">غير مطلوب</option></select></label>
+              <label class="field"><span>شرائح (سطر لكل شريحة: العنوان | الوصف | الرابط)</span><textarea name="slides_text" class="input" rows="4" placeholder="المقدمة | نظرة عامة | https://..."></textarea></label>
+              <div class="dialog-foot"><button class="btn btn-primary" type="submit">حفظ العرض</button></div>
+            </form>
+          </details>
+        </div>
+      </section>`);
+
+    // wire actions
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-open"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.id || '';
+        const p = presentations.find((x) => x.id === id);
+        const container = this.modal?.querySelector('#showcase-active');
+        if (p && container) container.innerHTML = renderActive(p);
+      });
+    });
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-status"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.id || '';
+        const status = btn.dataset.status || '';
+        try {
+          if (status === 'schedule' || status === 'ready' || status === 'start' || status === 'cancel') {
+            const note = (this.modal?.querySelector('#showcase-note') as HTMLTextAreaElement | null)?.value || '';
+            await api.presentationAction(id, status as any, status === 'cancel' ? { note } : {});
+            this.toast('تم تحديث حالة العرض', 'success');
+            await this.callbacks.onChanged();
+            await this.openShowcase();
+          }
+        } catch (e) { this.toast(e instanceof Error ? e.message : 'فشل تحديث العرض', 'error'); }
+      });
+    });
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-complete"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.id || '';
+        const decision = btn.dataset.decision || 'pending';
+        const note = (this.modal?.querySelector('#showcase-note') as HTMLTextAreaElement | null)?.value || '';
+        try {
+          await api.presentationAction(id, 'complete', { note, decision });
+          this.toast('تم حفظ قرار العرض', 'success');
+          await this.callbacks.onChanged();
+          await this.openShowcase();
+        } catch (e) { this.toast(e instanceof Error ? e.message : 'فشل حفظ القرار', 'error'); }
+      });
+    });
+    const slideNav = async (dir: number) => {
+      const p = active;
+      if (!p) return;
+      const slides = Array.isArray(p.slides) ? p.slides : [];
+      if (!slides.length) return;
+      const idx = Math.max(0, Math.min(slides.length - 1, Number(p.current_slide || 0) + dir));
+      try { await api.presentationSlide(p.id, idx); await this.callbacks.onChanged(); await this.openShowcase(); }
+      catch (e) { this.toast(e instanceof Error ? e.message : 'فشل تغيير الشريحة', 'error'); }
+    };
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-next"]').forEach((b) => b.addEventListener('click', () => void slideNav(1)));
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-prev"]').forEach((b) => b.addEventListener('click', () => void slideNav(-1)));
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-slide"]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.id || '';
+        const idx = Number(btn.dataset.slide || '0');
+        try { await api.presentationSlide(id, idx); await this.callbacks.onChanged(); await this.openShowcase(); }
+        catch (e) { this.toast(e instanceof Error ? e.message : 'فشل تغيير الشريحة', 'error'); }
+      });
+    });
+    this.modal?.querySelector<HTMLFormElement>('#showcase-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const form = ev.currentTarget as HTMLFormElement;
+      const fd = new FormData(form);
+      const slidesText = String(fd.get('slides_text') || '');
+      const slides = slidesText.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
+        const [title, content, url] = line.split('|').map((s) => (s || '').trim());
+        return { title: title || 'شريحة', content: content || '', url: url || '', notes: '' };
+      });
+      try {
+        await api.createPresentation({
+          title: String(fd.get('title') || ''),
+          project_name: String(fd.get('project_name') || ''),
+          presenter_employee_id: String(fd.get('presenter_employee_id') || ''),
+          app_url: String(fd.get('app_url') || ''),
+          objective: String(fd.get('objective') || ''),
+          summary: String(fd.get('summary') || ''),
+          qa_status: String(fd.get('qa_status') || 'pending') as any,
+          slides: slides as any,
+          requested_by: 'ceo',
+          audience: [],
+        } as any);
+        this.toast('تم إنشاء العرض', 'success');
+        await this.callbacks.onChanged();
+        await this.openShowcase();
+      } catch (e) { this.toast(e instanceof Error ? e.message : 'فشل إنشاء العرض', 'error'); }
+    });
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-new"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const details = this.modal?.querySelector('details');
+        if (details) details.open = true;
+      });
+    });
   }
 
   private async openSettings(): Promise<void> {
@@ -1831,6 +2054,10 @@ export class UiShell {
   }
 
   async openEmployee(id: string): Promise<void> {
+    const activeDraft = this.overlay.querySelector<HTMLTextAreaElement>(
+      "#employee-message-form textarea",
+    );
+    if (activeDraft && this.drawerId === id) this.drawerDraft = activeDraft.value;
     this.drawerId = id;
     this.renderDrawerLoading(id);
     try {
@@ -1841,6 +2068,16 @@ export class UiShell {
       this.toast(error instanceof Error ? error.message : "تعذر تحميل بيانات الموظف", "error");
       this.closeDrawer();
     }
+  }
+
+  private refreshDrawerSoon(): void {
+    const id = this.drawerId;
+    if (!id) return;
+    if (this.drawerRefreshTimer !== null) window.clearTimeout(this.drawerRefreshTimer);
+    this.drawerRefreshTimer = window.setTimeout(() => {
+      this.drawerRefreshTimer = null;
+      if (this.drawerId === id) void this.openEmployee(id);
+    }, 450);
   }
 
   private renderDrawerLoading(id: string): void {
@@ -1906,6 +2143,26 @@ export class UiShell {
       )
       .join("");
     const onBreak = detail.status === "break";
+    const messages = [...(detail.messages ?? [])].sort((a, b) =>
+      a.created_at.localeCompare(b.created_at),
+    );
+    const lastMessage = messages[messages.length - 1];
+    const thread = messages
+      .slice(-30)
+      .map((message) => {
+        const fromSelf = message.sender_id === detail.id;
+        const senderLabel = fromSelf
+          ? detail.name
+          : message.sender_id === "ceo"
+            ? "أنت (CEO)"
+            : this.employeeName(message.sender_id) || message.sender_id;
+        return `
+          <div class="chat-row ${fromSelf ? "chat-in" : "chat-out"}">
+            <div class="chat-meta"><span>${esc(senderLabel)}</span><span>${formatTime(message.created_at)}</span></div>
+            <div class="chat-bubble">${esc(message.content)}</div>
+          </div>`;
+      })
+      .join("");
 
     drawer.innerHTML = `
       <div class="drawer-head">
@@ -1964,14 +2221,21 @@ export class UiShell {
           <button class="btn btn-danger" data-action="employee-delete" data-id="${esc(detail.id)}">حذف الموظف وتحرير مكتبه</button>
         </div>
         <div class="drawer-section">
-          <div class="drawer-section-title">${icons.message}<span>مراسلة الموظف وتكليفه</span></div>
-          <form id="employee-message-form" data-recipient="${esc(detail.id)}">
+          <div class="drawer-section-title">${icons.message}<span>المحادثة والردود</span></div>
+          <div class="chat-thread">
+            ${thread || `<div class="empty-line">لا توجد رسائل بعد. أرسل رسالة وسيصلك رد الموظف هنا بعد التنفيذ.</div>`}
+          </div>
+          <form id="employee-message-form" data-recipient="${esc(detail.id)}" data-conversation="${esc(lastMessage?.conversation_id ?? "")}" data-parent="${esc(lastMessage?.id ?? "")}">
             <textarea name="content" rows="3" required placeholder="اكتب له المطلوب: أصلح المهام الفاشلة واشرح سبب الخطأ..."></textarea>
             <button class="btn btn-primary" type="submit">إرسال الرسالة وتنفيذ المطلوب</button>
           </form>
         </div>
       </div>`;
     this.overlay.appendChild(drawer);
+    const draftField = drawer.querySelector<HTMLTextAreaElement>(
+      "#employee-message-form textarea",
+    );
+    if (draftField && this.drawerDraft) draftField.value = this.drawerDraft;
   }
 
   private locationLabel(location: string): string {
@@ -2020,10 +2284,17 @@ export class UiShell {
     const submit = form.querySelector<HTMLButtonElement>("button[type=submit]");
     if (submit) submit.disabled = true;
     try {
-      await api.sendMessage({ recipient_id: recipientId, content });
+      await api.sendMessage({
+        recipient_id: recipientId,
+        content,
+        conversation_id: form.dataset.conversation || undefined,
+        parent_message_id: form.dataset.parent || undefined,
+      });
+      this.drawerDraft = "";
       form.reset();
-      this.toast("تم إرسال الرسالة وتحويلها إلى مهمة للموظف", "success");
+      this.toast("تم إرسال الرسالة وتحويلها إلى مهمة. سيظهر الرد في المحادثة بعد التنفيذ.", "success", 6000);
       await this.callbacks.onChanged();
+      if (this.drawerId === recipientId) await this.openEmployee(recipientId);
     } catch (error) {
       this.toast(error instanceof Error ? error.message : "تعذر إرسال الرسالة", "error");
     } finally {
@@ -2236,6 +2507,21 @@ export class UiShell {
 
   notifyEvent(event: LiveEvent): void {
     if (SILENT_EVENT_TYPES.has(event.type)) return;
+    if (this.drawerId) {
+      const data = (event.data ?? {}) as Record<string, unknown>;
+      const relatesToDrawer =
+        event.employee_id === this.drawerId ||
+        data.to === this.drawerId ||
+        data.from === this.drawerId;
+      const arrivedReply =
+        event.type === "agent.message_sent" &&
+        data.reply === true &&
+        relatesToDrawer;
+      const finishedTask =
+        (event.type === "agent.task_completed" || event.type === "agent.task_failed") &&
+        event.employee_id === this.drawerId;
+      if (arrivedReply || finishedTask) this.refreshDrawerSoon();
+    }
     const employee = event.employee_id ? this.employeeName(event.employee_id) : "";
     if (event.type === "agent.task_completed") {
       this.toast(`${employee}: ${event.message ?? "اكتملت المهمة"}`, "success");

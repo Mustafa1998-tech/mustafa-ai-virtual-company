@@ -25,6 +25,7 @@ export interface OfficeRefs {
   focusPoints: Record<string, THREE.Vector3>;
   dynamicWorkstations: Map<string, THREE.Group>;
   materials: OfficeMaterials;
+  tvScreen: THREE.Mesh;
 }
 
 function place<T extends THREE.Object3D>(object: T, x: number, y: number, z: number, ry = 0): T {
@@ -544,7 +545,9 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
   }
   const tvMaterial = new THREE.MeshBasicMaterial({ map: makeTvTexture(), toneMapped: false });
   box(group, materials.black, 2.9, 1.66, 0.08, 9.2, 1.95, -9.92);
-  plane(group, tvMaterial, 2.7, 1.48, 9.2, 1.95, -9.87);
+  const tvScreen = plane(group, tvMaterial, 2.7, 1.48, 9.2, 1.95, -9.87);
+  tvScreen.name = "showcase-tv";
+  tvScreen.userData.showcase = true;
   box(group, materials.black, 0.08, 0.45, 0.08, 9.2, 1.0, -9.9);
   box(group, materials.wood, 3.6, 0.04, 0.35, 9.2, 0.78, -9.94);
   box(group, materials.metal, 3.3, 0.012, 0.02, 9.2, 0.81, -9.78, 0, false);
@@ -730,6 +733,7 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
     focusPoints,
     dynamicWorkstations: new Map(),
     materials,
+    tvScreen,
   };
 }
 

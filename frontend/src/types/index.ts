@@ -82,6 +82,70 @@ export interface Meeting {
   active: boolean;
 }
 
+export interface ConversationMessage {
+  id: string;
+  conversation_id: string;
+  speaker_id: string;
+  speaker_name: string;
+  content: string;
+  kind: "text" | "system";
+  meta?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface Conversation {
+  id: string;
+  kind: "ambient" | "work_discussion" | "meeting" | "direct" | "manager_announcement" | "emergency_alert";
+  status: "active" | "ended" | "cancelled";
+  topic: string;
+  context: string;
+  task_id: string | null;
+  project_ref: string;
+  participants: string[];
+  participant_names: string[];
+  started_by: string;
+  turn_count: number;
+  max_turns: number;
+  last_message_at: string | null;
+  started_at: string;
+  ended_at: string | null;
+  end_reason: string;
+  messages?: ConversationMessage[];
+}
+
+export interface PresentationSlide {
+  title: string;
+  content: string;
+  url: string;
+  notes: string;
+}
+
+export interface Presentation {
+  id: string;
+  title: string;
+  project_name: string;
+  presenter_employee_id: string;
+  presenter_name: string;
+  requested_by: string;
+  audience: string[];
+  status: "draft" | "scheduled" | "ready" | "in_progress" | "completed" | "failed" | "cancelled" | "awaiting_approval";
+  app_url: string;
+  summary: string;
+  objective: string;
+  slides: PresentationSlide[];
+  current_slide: number;
+  qa_status: "pending" | "passed" | "failed" | "not_required";
+  qa_notes: string;
+  ceo_decision: "pending" | "approved" | "changes_requested" | "rejected";
+  ceo_notes: string;
+  linked_task_id: string | null;
+  scheduled_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
 export interface CompanySettings {
   max_steps: number;
   temperature: number;
@@ -90,6 +154,13 @@ export interface CompanySettings {
   reports_limit: number;
   auto_recover: boolean;
   run_tests_requires_approval: boolean;
+  conversations_ambient_enabled?: boolean;
+  conversations_ambient_level?: "low" | "medium" | "high";
+  conversations_spatial_range?: number;
+  conversations_dialogue_style?: "natural" | "professional" | "mixed";
+  conversations_language?: "ar" | "en" | "mixed";
+  conversations_mode?: "event-driven";
+  voice_enabled?: boolean;
 }
 
 export interface Artifact {
@@ -117,6 +188,9 @@ export interface Message {
   recipient_id: string;
   task_id: string | null;
   content: string;
+  conversation_id?: string;
+  message_type?: string;
+  parent_message_id?: string | null;
   created_at: string;
 }
 
@@ -159,6 +233,8 @@ export interface Snapshot {
   activities: Activity[];
   messages: Message[];
   meetings: Meeting[];
+  conversations?: Conversation[];
+  presentations?: Presentation[];
   settings?: CompanySettings;
   stats: Stats;
   system: SystemInfo;

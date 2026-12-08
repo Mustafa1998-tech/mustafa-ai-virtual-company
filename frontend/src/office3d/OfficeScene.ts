@@ -362,6 +362,9 @@ export class OfficeScene {
     this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
+    if (this.raycaster.intersectObject(this.refs.tvScreen, false).length > 0) {
+      return "__showcase__";
+    }
     const hits = this.raycaster.intersectObjects(this.avatars.getPickables(), true);
     if (hits.length === 0) return null;
     return this.avatars.employeeFromObject(hits[0].object);

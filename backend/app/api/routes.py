@@ -44,6 +44,12 @@ from app.events.bus import bus, event
 from app.models.schemas import (
     BreakUpdate,
     EmployeeUpdate,
+    ConversationEnd,
+    ConversationMessageCreate,
+    ConversationStart,
+    PresentationAction,
+    PresentationCreate,
+    PresentationUpdate,
     HireEmployeeRequest,
     MeetingCreate,
     MeetingEnd,
@@ -496,7 +502,11 @@ async def employee_detail(employee_id: str) -> dict[str, Any]:
                     "id": m.id,
                     "sender_id": m.sender_id,
                     "recipient_id": m.recipient_id,
+                    "task_id": m.task_id,
                     "content": m.content,
+                    "conversation_id": m.conversation_id,
+                    "message_type": m.message_type,
+                    "parent_message_id": m.parent_message_id,
                     "created_at": company._iso(m.created_at),
                 }
                 for m in messages
@@ -905,11 +915,20 @@ async def activity(limit: int = 50) -> list[dict[str, Any]]:
 
 
 @router.get("/messages")
-async def messages(limit: int = 50) -> list[dict[str, Any]]:
+async def messages(
+    limit: int = 50,
+    employee_id: str | None = None,
+    conversation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    query = select(Message).order_by(Message.created_at.desc()).limit(min(limit, 300))
+    if employee_id:
+        query = query.where(
+            (Message.sender_id == employee_id) | (Message.recipient_id == employee_id)
+        )
+    if conversation_id:
+        query = query.where(Message.conversation_id == conversation_id)
     with SessionLocal() as db:
-        rows = db.scalars(
-            select(Message).order_by(Message.created_at.desc()).limit(min(limit, 300))
-        ).all()
+        rows = db.scalars(query).all()
         return [
             {
                 "id": m.id,
@@ -917,6 +936,9 @@ async def messages(limit: int = 50) -> list[dict[str, Any]]:
                 "recipient_id": m.recipient_id,
                 "task_id": m.task_id,
                 "content": m.content,
+                "conversation_id": m.conversation_id,
+                "message_type": m.message_type,
+                "parent_message_id": m.parent_message_id,
                 "created_at": company._iso(m.created_at),
             }
             for m in rows
@@ -1137,6 +1159,146 @@ async def audit_csv(
     )
 
 
+
+# ------------------------------------------------------------------------- conversations
+@router.get("/conversations")
+async def list_conversations(active_only: bool = False, limit: int = 50) -> dict[str, Any]:
+    return {"conversations": company.conversations.list_conversations(active_only=active_only, limit=limit)}
+
+
+@router.post("/conversations", status_code=201)
+async def start_conversation(body: ConversationStart) -> dict[str, Any]:
+    try:
+        conv = await company.conversations.start_conversation(
+            kind=body.kind,
+            topic=body.topic,
+            context=body.context,
+            participants=body.participants,
+            started_by=body.started_by,
+            task_id=body.task_id,
+            project_ref=body.project_ref,
+            max_turns=body.max_turns,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return conv
+
+
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str) -> dict[str, Any]:
+    conv = company.conversations.get_conversation(conversation_id)
+    if not conv:
+        raise HTTPException(404, "المحادثة غير موجودة")
+    return conv
+
+
+@router.post("/conversations/{conversation_id}/messages", status_code=201)
+async def add_conversation_message(conversation_id: str, body: ConversationMessageCreate) -> dict[str, Any]:
+    try:
+        msg = await company.conversations.add_message(
+            conversation_id,
+            speaker_id=body.speaker_id,
+            content=body.content,
+            kind=body.kind,
+            meta=body.meta,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return msg
+
+
+@router.post("/conversations/{conversation_id}/end")
+async def end_conversation(conversation_id: str, body: ConversationEnd | None = None) -> dict[str, Any]:
+    try:
+        conv = await company.conversations.end_conversation(conversation_id, reason=(body.reason if body else "completed"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return conv
+
+
+# ------------------------------------------------------------------------- presentations / showcase
+@router.get("/presentations")
+async def list_presentations(status: str | None = None, limit: int = 100) -> dict[str, Any]:
+    return {"presentations": company.presentations.list(status=status, limit=limit)}
+
+
+@router.post("/presentations", status_code=201)
+async def create_presentation(body: PresentationCreate) -> dict[str, Any]:
+    try:
+        return await company.presentations.create(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/presentations/{presentation_id}")
+async def get_presentation(presentation_id: str) -> dict[str, Any]:
+    row = company.presentations.get(presentation_id)
+    if not row:
+        raise HTTPException(404, "العرض غير موجود")
+    return row
+
+
+@router.patch("/presentations/{presentation_id}")
+async def update_presentation(presentation_id: str, body: PresentationUpdate) -> dict[str, Any]:
+    try:
+        return await company.presentations.update(presentation_id, body.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/schedule")
+async def schedule_presentation(presentation_id: str) -> dict[str, Any]:
+    try:
+        return await company.presentations.schedule(presentation_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/ready")
+async def ready_presentation(presentation_id: str) -> dict[str, Any]:
+    try:
+        return await company.presentations.mark_ready(presentation_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/start")
+async def start_presentation(presentation_id: str) -> dict[str, Any]:
+    try:
+        return await company.presentations.start(presentation_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/slide")
+async def set_presentation_slide(presentation_id: str, body: PresentationAction) -> dict[str, Any]:
+    if body.slide_index is None:
+        raise HTTPException(400, "slide_index مطلوب")
+    try:
+        return await company.presentations.set_slide(presentation_id, body.slide_index)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/complete")
+async def complete_presentation(presentation_id: str, body: PresentationAction | None = None) -> dict[str, Any]:
+    try:
+        return await company.presentations.complete(
+            presentation_id,
+            note=(body.note if body else ""),
+            decision=(body.decision if body else None),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/presentations/{presentation_id}/cancel")
+async def cancel_presentation(presentation_id: str, body: PresentationAction | None = None) -> dict[str, Any]:
+    try:
+        return await company.presentations.cancel(presentation_id, note=(body.note if body else ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
 # ------------------------------------------------------------------------- settings
 @router.get("/settings")
 async def get_settings() -> dict[str, Any]:
@@ -1150,6 +1312,13 @@ async def get_settings() -> dict[str, Any]:
             "reports_limit": {"min": 20, "max": 1000, "type": "int"},
             "auto_recover": {"type": "bool"},
             "run_tests_requires_approval": {"type": "bool"},
+            "conversations_ambient_enabled": {"type": "bool"},
+            "conversations_ambient_level": {"type": "enum", "options": ["low", "medium", "high"]},
+            "conversations_spatial_range": {"min": 2, "max": 30, "type": "int"},
+            "conversations_dialogue_style": {"type": "enum", "options": ["natural", "professional", "mixed"]},
+            "conversations_language": {"type": "enum", "options": ["ar", "en", "mixed"]},
+            "conversations_mode": {"type": "enum", "options": ["event-driven"]},
+            "voice_enabled": {"type": "bool"},
         },
     }
 

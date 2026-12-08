@@ -211,3 +211,64 @@ class ProvisioningLog(Base):
     status: Mapped[str] = mapped_column(String(24))
     details: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("conv"))
+    kind: Mapped[str] = mapped_column(String(40), default="ambient")  # ambient/work_discussion/meeting/direct/manager_announcement/emergency_alert
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)  # active/ended/cancelled
+    topic: Mapped[str] = mapped_column(String(240), default="")
+    context: Mapped[str] = mapped_column(Text, default="")
+    task_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    project_ref: Mapped[str] = mapped_column(String(120), default="")
+    participants: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str]
+    started_by: Mapped[str] = mapped_column(String(40), default="system")
+    turn_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_turns: Mapped[int] = mapped_column(Integer, default=8)
+    last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    end_reason: Mapped[str] = mapped_column(String(120), default="")
+
+
+class ConversationMessage(Base):
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("cmsg"))
+    conversation_id: Mapped[str] = mapped_column(String(40), ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    speaker_id: Mapped[str] = mapped_column(String(40), index=True)
+    speaker_name: Mapped[str] = mapped_column(String(120), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    kind: Mapped[str] = mapped_column(String(24), default="text")  # text/system
+    meta: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class Presentation(Base):
+    __tablename__ = "presentations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("pres"))
+    title: Mapped[str] = mapped_column(String(240))
+    project_name: Mapped[str] = mapped_column(String(240), default="")
+    presenter_employee_id: Mapped[str] = mapped_column(String(40), ForeignKey("employees.id"), index=True)
+    requested_by: Mapped[str] = mapped_column(String(40), default="ceo")
+    audience: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str]
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
+    # draft/scheduled/ready/in_progress/completed/failed/cancelled/awaiting_approval
+    app_url: Mapped[str] = mapped_column(String(1000), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    objective: Mapped[str] = mapped_column(Text, default="")
+    slides: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[{title,content,url,notes}]
+    current_slide: Mapped[int] = mapped_column(Integer, default=0)
+    qa_status: Mapped[str] = mapped_column(String(32), default="pending")  # pending/passed/failed/not_required
+    qa_notes: Mapped[str] = mapped_column(Text, default="")
+    ceo_decision: Mapped[str] = mapped_column(String(32), default="pending")  # pending/approved/changes_requested/rejected
+    ceo_notes: Mapped[str] = mapped_column(Text, default="")
+    linked_task_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
