@@ -112,64 +112,179 @@ function mountAudioUi(): void {
   const btn = document.createElement("button");
   btn.className = "audio-fab";
   btn.type = "button";
-  btn.title = "Ø§Ù„ØµÙˆØª";
-  btn.textContent = "ØµÙˆØª";
-  btn.setAttribute("aria-label", "Ø§Ù„ØªØ­ÙƒÙ… Ø¨Ø§Ù„ØµÙˆØª");
+  btn.title = "الصوت";
+  btn.textContent = "صوت";
+  btn.setAttribute("aria-label", "التحكم بالصوت");
   document.body.appendChild(btn);
 
   const panel = document.createElement("div");
   panel.className = "audio-panel hidden";
   panel.innerHTML = `
-    <div class="audio-panel-head"><span>ØµÙˆØª Ø§Ù„Ù…ÙƒØªØ¨</span><button type="button" class="audio-close" aria-label="Ø¥ØºÙ„Ø§Ù‚">Ã—</button></div>
-    <label class="audio-row"><span>ØªÙØ¹ÙŠÙ„ Ø§Ù„ØµÙˆØª</span><input id="audio-enabled" type="checkbox"></label>
-    <label class="audio-row"><span>Ø£ØµÙˆØ§Øª Ø§Ù„Ù…ÙˆØ¸ÙÙŠÙ†</span><input id="audio-voice-vol" type="range" min="0" max="1" step="0.05" value="0.85"></label>
-    <label class="audio-row"><span>Ø£ØµÙˆØ§Øª Ø§Ù„Ù…ÙƒØªØ¨</span><input id="audio-ambient-vol" type="range" min="0" max="1" step="0.05" value="0.25"></label>
-    <label class="audio-row"><span>Ø§Ù„Ø£ØµÙˆØ§Øª Ø§Ù„Ù…Ø­ÙŠØ·Ø©</span><input id="audio-ambient-on" type="checkbox" checked></label>
-    <label class="audio-row"><span>ØµÙˆØª Ù…ÙƒØ§Ù†ÙŠ</span><input id="audio-spatial" type="checkbox" checked></label>
-    <label class="audio-row"><span>Ø§Ù„Ø§Ø³ØªÙ…Ø§Ø¹ Ù„Ù…ÙˆØ¸Ù</span><select id="audio-focus"><option value="">Ø§Ù„ÙƒÙ„</option></select></label>
-    <div class="audio-note">Ù„Ø§ ÙŠØ¹Ù…Ù„ Ø§Ù„ØµÙˆØª Ù‚Ø¨Ù„ ØªÙØ§Ø¹Ù„Ùƒ. Ø§Ù„Ø£ØµÙˆØ§Øª Ù…ÙˆÙ„Ø¯Ø© Ù…Ø­Ù„ÙŠØ§Ù‹.</div>`;
+    <div class="audio-panel-head"><span>صوت المكتب</span><button type="button" class="audio-close" aria-label="إغلاق">×</button></div>
+    <label class="audio-row"><span>تفعيل الصوت</span><input id="audio-enabled" type="checkbox"></label>
+    <label class="audio-row"><span>أصوات الموظفين</span><input id="audio-voice-vol" type="range" min="0" max="1" step="0.05" value="0.85"></label>
+    <label class="audio-row"><span>أصوات المكتب</span><input id="audio-ambient-vol" type="range" min="0" max="1" step="0.05" value="0.25"></label>
+    <label class="audio-row"><span>الأصوات المحيطة</span><input id="audio-ambient-on" type="checkbox" checked></label>
+    <label class="audio-row"><span>صوت مكاني</span><input id="audio-spatial" type="checkbox" checked></label>
+    <label class="audio-row"><span>الاستماع لموظف</span><select id="audio-focus"><option value="">الكل</option></select></label>
+    <label class="audio-row"><span>كتم موظف</span><select id="audio-mute"><option value="">بدون</option></select></label>
+    <div class="audio-presets">
+      <button type="button" class="audio-preset" data-preset="normal">عادي</button>
+      <button type="button" class="audio-preset" data-preset="focus">تركيز</button>
+      <button type="button" class="audio-preset" data-preset="quiet">هادئ</button>
+      <button type="button" class="audio-preset" data-preset="meeting">اجتماع</button>
+    </div>
+    <div class="audio-exec">
+      <div class="audio-exec-title">تفاعل تنفيذي</div>
+      <select id="audio-exec-target"><option value="">اختر موظفاً</option></select>
+      <textarea id="audio-exec-text" rows="2" placeholder="اكتب رسالة/سؤال للموظف..."></textarea>
+      <div class="audio-exec-actions">
+        <button type="button" id="audio-exec-say" class="audio-preset">نطق الرسالة</button>
+        <button type="button" id="audio-exec-send" class="audio-preset">إرسال للموظف</button>
+      </div>
+      <div class="audio-note">STT: استخدم زر الميكروفون إن كان المتصفح يدعمه.</div>
+      <button type="button" id="audio-exec-mic" class="audio-preset">ميكروفون</button>
+    </div>
+    <div class="audio-note" id="audio-status-note">لا يعمل الصوت قبل تفاعلك. الأصوات مولدة محلياً.</div>`;
   document.body.appendChild(panel);
   audioPanel = panel;
 
-  const syncBtn = () => { btn.textContent = officeAudio.settings.enabled ? "ØµÙˆØª" : "ØµÙˆØª"; btn.classList.toggle("active", officeAudio.settings.enabled); btn.classList.toggle("muted", !officeAudio.settings.enabled); };
+  const syncBtn = () => { btn.textContent = officeAudio.settings.enabled ? "صوت" : "صوت"; btn.classList.toggle("active", officeAudio.settings.enabled); btn.classList.toggle("muted", !officeAudio.settings.enabled); };
   const enabled = panel.querySelector<HTMLInputElement>("#audio-enabled")!;
   const voiceVol = panel.querySelector<HTMLInputElement>("#audio-voice-vol")!;
   const ambVol = panel.querySelector<HTMLInputElement>("#audio-ambient-vol")!;
   const ambOn = panel.querySelector<HTMLInputElement>("#audio-ambient-on")!;
   const spatial = panel.querySelector<HTMLInputElement>("#audio-spatial")!;
   const focus = panel.querySelector<HTMLSelectElement>("#audio-focus")!;
+  const mute = panel.querySelector<HTMLSelectElement>("#audio-mute")!;
+  const execTarget = panel.querySelector<HTMLSelectElement>("#audio-exec-target")!;
+  const execText = panel.querySelector<HTMLTextAreaElement>("#audio-exec-text")!;
+  const execSay = panel.querySelector<HTMLButtonElement>("#audio-exec-say")!;
+  const execSend = panel.querySelector<HTMLButtonElement>("#audio-exec-send")!;
+  const execMic = panel.querySelector<HTMLButtonElement>("#audio-exec-mic")!;
+  const statusNote = panel.querySelector<HTMLElement>("#audio-status-note")!;
 
   btn.addEventListener("click", () => { panel.classList.toggle("hidden"); });
   panel.querySelector(".audio-close")?.addEventListener("click", () => panel.classList.add("hidden"));
   enabled.addEventListener("change", async () => {
-    if (enabled.checked) {
-      await officeAudio.unlock();
-      officeAudio.settings.enabled = true;
-    } else {
-      officeAudio.suspend();
-    }
+    if (enabled.checked) { await officeAudio.unlock(); officeAudio.settings.enabled = true; }
+    else { officeAudio.suspend(); }
     officeAudio.applySettings();
     syncBtn();
   });
-  voiceVol.addEventListener("input", () => { officeAudio.settings.voiceVolume = Number(voiceVol.value); officeAudio.applySettings(); });
-  ambVol.addEventListener("input", () => { officeAudio.settings.ambientVolume = Number(ambVol.value); officeAudio.applySettings(); });
-  ambOn.addEventListener("change", () => { officeAudio.settings.ambientEnabled = ambOn.checked; officeAudio.applySettings(); });
-  spatial.addEventListener("change", () => { officeAudio.settings.spatialEnabled = spatial.checked; officeAudio.applySettings(); });
-  focus.addEventListener("change", () => { officeAudio.settings.focusEmployee = focus.value; });
+  voiceVol.addEventListener("input", () => { officeAudio.settings.voiceVolume = Number(voiceVol.value); officeAudio.applySettings(); void persistAudioSettings(); });
+  ambVol.addEventListener("input", () => { officeAudio.settings.ambientVolume = Number(ambVol.value); officeAudio.applySettings(); void persistAudioSettings(); });
+  ambOn.addEventListener("change", () => { officeAudio.settings.ambientEnabled = ambOn.checked; officeAudio.applySettings(); void persistAudioSettings(); });
+  spatial.addEventListener("change", () => { officeAudio.settings.spatialEnabled = spatial.checked; officeAudio.applySettings(); void persistAudioSettings(); });
+  focus.addEventListener("change", () => { officeAudio.settings.focusEmployee = focus.value; void persistAudioSettings(); });
+  mute.addEventListener("change", () => {
+    const id = mute.value;
+    if (!id) return;
+    if (officeAudio.settings.muted.has(id)) officeAudio.settings.muted.delete(id); else officeAudio.settings.muted.add(id);
+    mute.value = "";
+    void persistAudioSettings();
+    renderMuteNote();
+  });
 
-  // populate focus list when snapshot arrives
-  const refreshFocus = () => {
-    const current = focus.value;
+  function renderMuteNote() {
+    const names = (snapshot?.employees ?? []).filter(e => officeAudio.settings.muted.has(e.id)).map(e => e.name);
+    statusNote.textContent = names.length ? `مكتوم: ${names.join("، ")}` : "لا يعمل الصوت قبل تفاعلك. الأصوات مولدة محلياً.";
+  }
+
+  async function persistAudioSettings() {
+    try {
+      await api.updateSettings({
+        voice_volume: officeAudio.settings.voiceVolume,
+        ambient_volume: officeAudio.settings.ambientVolume,
+        ambient_enabled: officeAudio.settings.ambientEnabled,
+        spatial_audio_enabled: officeAudio.settings.spatialEnabled,
+        voice_focus_employee: officeAudio.settings.focusEmployee,
+        voice_muted_employees: [...officeAudio.settings.muted],
+      } as any);
+    } catch { /* local UI still works */ }
+  }
+
+  panel.querySelectorAll<HTMLButtonElement>(".audio-preset[data-preset]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const preset = el.dataset.preset;
+      if (preset === "quiet") { officeAudio.settings.voiceVolume = 0.35; officeAudio.settings.ambientVolume = 0.05; officeAudio.settings.ambientEnabled = false; }
+      if (preset === "focus") { officeAudio.settings.voiceVolume = 0.2; officeAudio.settings.ambientVolume = 0.0; officeAudio.settings.ambientEnabled = false; officeAudio.settings.focusEmployee = ""; }
+      if (preset === "meeting") { officeAudio.settings.voiceVolume = 0.9; officeAudio.settings.ambientVolume = 0.08; officeAudio.settings.ambientEnabled = true; officeAudio.settings.spatialEnabled = true; }
+      if (preset === "normal") { officeAudio.settings.voiceVolume = 0.85; officeAudio.settings.ambientVolume = 0.25; officeAudio.settings.ambientEnabled = true; officeAudio.settings.spatialEnabled = true; officeAudio.settings.focusEmployee = ""; officeAudio.settings.muted.clear(); }
+      voiceVol.value = String(officeAudio.settings.voiceVolume);
+      ambVol.value = String(officeAudio.settings.ambientVolume);
+      ambOn.checked = officeAudio.settings.ambientEnabled;
+      spatial.checked = officeAudio.settings.spatialEnabled;
+      focus.value = officeAudio.settings.focusEmployee;
+      officeAudio.applySettings();
+      renderMuteNote();
+      void persistAudioSettings();
+    });
+  });
+
+  execSay.addEventListener("click", async () => {
+    const id = execTarget.value;
+    const text = execText.value.trim();
+    if (!id || !text) return;
+    await officeAudio.unlock();
+    officeAudio.settings.enabled = true;
+    enabled.checked = true;
+    syncBtn();
+    showSpeechCaption("المدير التنفيذي", text);
+    scene.flash(id, "talking", 3);
+    scene.setSpeaking(id, 1);
+    const res = await officeAudio.speak(id, text);
+    window.setTimeout(() => scene.setSpeaking(id, 0), ((res?.clip.duration ?? 2.5) * 1000) + 200);
+  });
+
+  execSend.addEventListener("click", async () => {
+    const id = execTarget.value;
+    const text = execText.value.trim();
+    if (!id || !text) return;
+    execSend.disabled = true;
+    try {
+      await api.sendMessage({ sender_id: "ceo", recipient_id: id, content: text });
+      showSpeechCaption("أنت → " + (snapshot?.employees.find(e=>e.id===id)?.name ?? id), text);
+      execText.value = "";
+      scheduleRefresh(0);
+    } catch (err) {
+      statusNote.textContent = err instanceof Error ? err.message : "تعذر إرسال الرسالة";
+    } finally {
+      execSend.disabled = false;
+    }
+  });
+
+  execMic.addEventListener("click", () => {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) { statusNote.textContent = "المتصفح لا يدعم STT (Web Speech API)."; return; }
+    const rec = new SR();
+    rec.lang = "ar-SA";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (ev: any) => {
+      const t = ev?.results?.[0]?.[0]?.transcript;
+      if (typeof t === "string" && t.trim()) execText.value = (execText.value ? execText.value + " " : "") + t.trim();
+    };
+    rec.onerror = () => { statusNote.textContent = "تعذر التقاط الصوت من الميكروفون."; };
+    rec.start();
+    statusNote.textContent = "جارٍ الاستماع...";
+  });
+
+  const refreshLists = () => {
     const employees = (snapshot?.employees ?? []).filter(e => !e.archived);
-    const options = ['<option value="">Ø§Ù„ÙƒÙ„</option>'].concat(employees.map(e => `<option value="${e.id}">${e.name}</option>`));
-    focus.innerHTML = options.join("");
-    focus.value = current;
+    const opts = ['<option value="">الكل</option>'].concat(employees.map(e => `<option value="${e.id}">${e.name}</option>`));
+    const curFocus = focus.value; focus.innerHTML = opts.join(""); focus.value = curFocus;
+    const muteOpts = ['<option value="">بدون</option>'].concat(employees.map(e => `<option value="${e.id}">${officeAudio.settings.muted.has(e.id) ? "إلغاء كتم " : "كتم "}${e.name}</option>`));
+    mute.innerHTML = muteOpts.join("");
+    const tgt = execTarget.value;
+    execTarget.innerHTML = ['<option value="">اختر موظفاً</option>'].concat(employees.map(e => `<option value="${e.id}">${e.name}</option>`)).join("");
+    execTarget.value = tgt;
+    renderMuteNote();
   };
-  window.setInterval(refreshFocus, 4000);
-  refreshFocus();
+  window.setInterval(refreshLists, 4000);
+  refreshLists();
   syncBtn();
 
-  // Unlock AudioContext on first user gesture (required by browsers).
   const unlockOnce = () => { void officeAudio.unlock().then(syncBtn); window.removeEventListener("pointerdown", unlockOnce); window.removeEventListener("keydown", unlockOnce); };
   window.addEventListener("pointerdown", unlockOnce);
   window.addEventListener("keydown", unlockOnce);
@@ -255,8 +370,16 @@ function handleEvent(event: LiveEvent): void {
       if (from) scene.handoff(from, id, 8);
       scene.flash(id, "waiting", 2.5);
     } else if (event.type === "agent.approval_requested") scene.flash(id, "thinking", 3.4);
-    else if (event.type === "agent.task_completed") scene.flash(id, "celebrate", 5.5);
-    else if (event.type === "agent.task_failed") scene.flash(id, "error", 4.5);
+    else if (event.type === "agent.task_completed") {
+      scene.flash(id, "celebrate", 5.5);
+      const title = String((data as any).title ?? "");
+      if (title) { showSpeechCaption(String((snapshot?.employees??[]).find(e=>e.id===id)?.name ?? id), `أنجزت: ${title}`); void officeAudio.speak(id, `أنجزت مهمة ${title}`); }
+    }
+    else if (event.type === "agent.task_failed") {
+      scene.flash(id, "error", 4.5);
+      const err = String((data as any).error ?? (event.message ?? ""));
+      if (err) { showSpeechCaption(String((snapshot?.employees??[]).find(e=>e.id===id)?.name ?? id), `مشكلة: ${err}`); void officeAudio.speak(id, `لدي مشكلة في المهمة. ${err.slice(0,120)}`); }
+    }
   }
   scheduleRefresh();
 }

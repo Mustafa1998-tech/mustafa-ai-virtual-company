@@ -901,6 +901,37 @@ class Company:
         }
 
     # ------------------------------------------------------------------ cleanup
+
+    async def maybe_ambient_for_task(self, task: Any, *, outcome: str) -> None:
+        """Event-driven ambient/work chat seeded from a real task outcome.
+
+        Conservative: uses existing conversation guards and never invents facts.
+        """
+        if not self.setting("conversations_ambient_enabled", True):
+            return
+        try:
+            with SessionLocal() as db:
+                assignee = db.get(Employee, task.assigned_to) if task.assigned_to else None
+                peer = db.scalars(select(Employee).where(Employee.id != task.assigned_to, Employee.online == True, Employee.archived == False)).first()
+            if not assignee or not peer:
+                return
+            if outcome == "completed":
+                topic = f"????? ????: {task.title[:80]}"
+                ctx = f"?????? ?????? {assignee.name}. ???? ????? ?????? ?????."
+            elif outcome == "failed":
+                topic = f"?????? ???? ????: {task.title[:80]}"
+                ctx = f"?????? ????? ?? {assignee.name}. ?????? ??? ?? ???? ??? ????? ???????."
+            else:
+                return
+            await self.conversations.suggest_ambient_conversation(
+                trigger=f"task.{outcome}",
+                employee_ids=[assignee.id, peer.id],
+                topic=topic,
+                context=ctx,
+                task_id=task.id,
+            )
+        except Exception:
+            logger.debug("ambient conversation skipped", exc_info=True)
     async def shutdown(self) -> None:
         if self.runner:
             await self.runner.cancel_all()

@@ -1356,6 +1356,7 @@ class AgentRunner:
             detail_parts.append("المخرجات: " + "، ".join(str(item) for item in deliverables[:6]))
         if verification:
             detail_parts.append("التحقق: " + verification)
+        await self.company.maybe_ambient_for_task(task, outcome="completed")
         await self._post_reply(
             task, employee, ok=True, summary=summary, detail="\n".join(detail_parts)
         )

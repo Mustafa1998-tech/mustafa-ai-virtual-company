@@ -39,6 +39,7 @@ LEGACY_PIPER = ROOT / "tools" / "piper" / "piper.exe"
 MAX_TEXT = 420
 
 ARABIC_RANGE = re.compile(r"[\u0600-\u06FF]")
+ARABIC_DIACRITICS = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 MARKUP = re.compile(r"[*_#`>\[\]{}]|https?://\S+")
 
 
@@ -46,13 +47,25 @@ def detect_language(text: str) -> str:
     return "ar" if len(ARABIC_RANGE.findall(text)) >= 2 else "en"
 
 
+def normalize_arabic_for_tts(text: str) -> str:
+    # Piper/espeakbridge can crash on some Arabic forms; normalization keeps
+    # meaning while removing characters that commonly trigger the bug.
+    value = ARABIC_DIACRITICS.sub("", text)
+    value = value.replace("\u0623", "\u0627").replace("\u0625", "\u0627").replace("\u0622", "\u0627")
+    value = value.replace("\u0649", "\u064a").replace("\u0629", "\u0647")
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
+
+
 def clean_for_speech(text: str) -> str:
     """Turn a chat message into something worth reading aloud."""
     value = MARKUP.sub(" ", text or "")
     value = re.sub(r"\s+", " ", value).strip()
-    value = re.sub(r"التحقيق\s*:[^\n.]*\.?", "", value).strip()
-    return value[:MAX_TEXT].strip()
-
+    value = re.sub(r"\u0627\u0644\u062a\u062d\u0642\u064a\u0642\s*:[^\n.]*\.?", "", value).strip()
+    value = value[:MAX_TEXT].strip()
+    if detect_language(value) == "ar":
+        value = normalize_arabic_for_tts(value)
+    return value
 
 @dataclass(slots=True)
 class SpeechClip:
