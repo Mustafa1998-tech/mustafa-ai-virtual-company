@@ -225,6 +225,12 @@ export const api = {
   deleteSkill: (id: string) =>
     request<{ ok: boolean }>(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" }),
   workstations: () => request<Array<Record<string, unknown>>>("/api/office/workstations"),
+  audioStatus: () => request<import("../types").AudioStatus>("/api/audio/status"),
+  audioProfiles: () => request<{ profiles: import("../types").VoiceProfile[] }>("/api/audio/profiles"),
+  updateAudioProfile: (employeeId: string, payload: Partial<import("../types").VoiceProfile>) =>
+    request<import("../types").VoiceProfile>(`/api/audio/profiles/${encodeURIComponent(employeeId)}`, { method: "PUT", body: JSON.stringify(payload) }),
+  speak: (employeeId: string, text: string) =>
+    request<import("../types").SpeechResponse>("/api/audio/speak", { method: "POST", body: JSON.stringify({ employee_id: employeeId, text }) }),
 };
 
 export type { Artifact };

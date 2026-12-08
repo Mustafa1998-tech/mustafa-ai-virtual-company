@@ -162,6 +162,7 @@ export class HumanAvatar {
   private readonly tmpQ3 = new THREE.Quaternion();
   private seated = false;
   private readonly baseHeight: number;
+  private speakLevel = 0;
 
   constructor(source: GLTF, key: string, tint?: number, variation: AvatarVariation = {}) {
     this.baseHeight = AVATAR_HEIGHT[key] ?? 1.75;
@@ -249,6 +250,11 @@ export class HumanAvatar {
 
   setSelected(selected: boolean): void {
     this.ring.visible = selected;
+  }
+
+  /** Procedural speech energy (0..1). Drives head/jaw motion while audio plays. */
+  setSpeaking(level: number): void {
+    this.speakLevel = Math.max(0, Math.min(1, level));
   }
 
   setPosition(x: number, z: number, y = 0): void {
@@ -536,20 +542,32 @@ export class HumanAvatar {
           weight,
         );
         break;
-      case "talking":
+      case "talking": {
+        const talk = Math.max(this.speakLevel, 0.15);
         this.applySeatedTorso(time, 0.05, weight);
         this.applyLegs(true, weight);
         this.aim("LeftArm", new THREE.Vector3(-0.2, -1, 0.06), weight);
         this.aim("LeftForeArm", new THREE.Vector3(-0.18, -0.55, 0.84), weight);
         this.aim(
           "RightArm",
-          new THREE.Vector3(0.36, -0.75, 0.42 + Math.sin(time * 2.2) * 0.08),
+          new THREE.Vector3(0.36, -0.75, 0.42 + Math.sin(time * 2.2) * 0.08 * talk),
           weight,
         );
         this.aim("RightForeArm", new THREE.Vector3(-0.2, 0.55, 0.8), weight);
-        this.aim("Head", new THREE.Vector3(Math.sin(time * 1.4) * 0.18, 1, 0.12), weight);
+        // Procedural lip-sync proxy: small nod + jaw dip pulsed by speech energy.
+        this.aim(
+          "Head",
+          new THREE.Vector3(
+            Math.sin(time * 1.4) * 0.18,
+            1 - Math.abs(Math.sin(time * 8.5)) * 0.06 * talk,
+            0.12 + Math.abs(Math.sin(time * 10.5)) * 0.05 * talk,
+          ),
+          weight,
+        );
         break;
-      case "talkingStand":
+      }
+      case "talkingStand": {
+        const talk = Math.max(this.speakLevel, 0.15);
         // Standing beside a colleague's desk after a real handoff walk.
         this.applySeatedTorso(time, 0.02, weight);
         this.applyLegs(false, weight);
@@ -557,12 +575,21 @@ export class HumanAvatar {
         this.aim("LeftForeArm", new THREE.Vector3(-0.12, -0.9, 0.28), weight);
         this.aim(
           "RightArm",
-          new THREE.Vector3(0.42, -0.62, 0.5 + Math.sin(time * 2.4) * 0.1),
+          new THREE.Vector3(0.42, -0.62, 0.5 + Math.sin(time * 2.4) * 0.1 * talk),
           weight,
         );
         this.aim("RightForeArm", new THREE.Vector3(-0.15, 0.6, 0.7), weight);
-        this.aim("Head", new THREE.Vector3(Math.sin(time * 1.1) * 0.22, 1, 0.08), weight);
+        this.aim(
+          "Head",
+          new THREE.Vector3(
+            Math.sin(time * 1.1) * 0.22,
+            1 - Math.abs(Math.sin(time * 8.5)) * 0.05 * talk,
+            0.08 + Math.abs(Math.sin(time * 10.5)) * 0.05 * talk,
+          ),
+          weight,
+        );
         break;
+      }
       case "meeting":
         this.applySeatedTorso(time, 0.04, weight);
         this.applyLegs(true, weight);

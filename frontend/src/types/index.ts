@@ -332,3 +332,40 @@ export interface ReportData {
   totals: { completed: number; failed: number };
   filters: { start: string | null; end: string | null; employee_id: string | null };
 }
+
+export interface VoiceProfile {
+  employee_id: string;
+  voice_ar: string;
+  voice_en: string;
+  pitch: number;
+  rate: number;
+  style: string;
+  enabled: boolean;
+  updated_at: string | null;
+}
+
+export interface AudioStatus {
+  available: boolean;
+  high_quality: boolean;
+  provider: string;
+  reason: string;
+  voices: Array<{ key: string; name: string; language: string }>;
+}
+
+export interface SpeechClip {
+  filename: string;
+  url: string;
+  duration: number;
+  provider: string;
+  language: string;
+  voice: string;
+  cached: boolean;
+}
+
+export interface SpeechResponse {
+  employee_id: string;
+  text: string;
+  clip: SpeechClip;
+  pitch: number;
+  rate: number;
+}

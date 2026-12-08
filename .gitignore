@@ -48,3 +48,7 @@ backend/tests/*.db-wal
 # Local agent/test artifacts
 .superpowers/
 frontend/test-results/
+
+# Local TTS runtime (downloaded by scripts/setup_voices.py)
+backend/tools/
+backend/.piper-venv/

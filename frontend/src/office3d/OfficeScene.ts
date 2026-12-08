@@ -264,6 +264,16 @@ export class OfficeScene {
     this.avatars.flash(id, mode, seconds);
   }
 
+  setSpeaking(id: string, level: number): void {
+    this.avatars.setSpeaking(id, level);
+  }
+
+  getCameraState(): { x: number; y: number; z: number; yaw: number } {
+    const dx = this.camera.position.x - this.controls.target.x;
+    const dz = this.camera.position.z - this.controls.target.z;
+    return { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z, yaw: Math.atan2(dx, dz) };
+  }
+
   /** Real A2A handoff: walk to the colleague's desk, talk, then return. */
   handoff(fromId: string, toId: string, seconds = 8): void {
     this.avatars.visit(fromId, toId, seconds);

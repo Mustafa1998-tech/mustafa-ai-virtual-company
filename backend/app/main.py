@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
+from app.audio.api import router as audio_router
 from app.config import CORS_ORIGINS, FRONTEND_DIR
 from app.services.company import company
 
@@ -44,6 +45,7 @@ app.add_middleware(
 )
 
 app.include_router(router)
+app.include_router(audio_router)
 
 
 @app.get("/")

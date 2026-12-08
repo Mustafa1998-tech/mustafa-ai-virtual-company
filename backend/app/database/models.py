@@ -272,3 +272,20 @@ class Presentation(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class VoiceProfile(Base):
+    """Per-employee speaking identity used by the local TTS service."""
+
+    __tablename__ = "voice_profiles"
+
+    employee_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("employees.id", ondelete="CASCADE"), primary_key=True
+    )
+    voice_ar: Mapped[str] = mapped_column(String(80), default="")
+    voice_en: Mapped[str] = mapped_column(String(80), default="")
+    pitch: Mapped[float] = mapped_column(Float, default=0.0)  # semitones
+    rate: Mapped[float] = mapped_column(Float, default=1.0)  # 1.0 = normal
+    style: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

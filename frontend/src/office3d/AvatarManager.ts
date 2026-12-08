@@ -293,6 +293,10 @@ export class AvatarManager {
     return path;
   }
 
+  setSpeaking(id: string, level: number): void {
+    this.managed.get(id)?.avatar.setSpeaking(level);
+  }
+
   flash(id: string, mode: AvatarMode, seconds = 3.5): void {
     const managed = this.managed.get(id);
     if (!managed) return;

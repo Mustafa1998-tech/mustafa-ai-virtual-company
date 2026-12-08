@@ -33,6 +33,8 @@ from app.events.bus import bus, event
 from app.services.ollama import OllamaError, ollama
 from app.services.conversations import ConversationEngine
 from app.services.presentations import PresentationService
+from app.audio.tts import TTSService
+from app.audio.voices import VoiceIdentityManager
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "conversations_dialogue_style": "mixed",    # natural|professional|mixed
     "conversations_language": "mixed",          # ar|en|mixed
     "conversations_mode": "event-driven",       # event-driven only
-    "voice_enabled": False,                      # TTS/STT disabled until Phase 2+
+    "voice_enabled": False,                      # Master switch: no audio before user opt-in
+    "voice_volume": 0.85,
+    "ambient_enabled": True,
+    "ambient_volume": 0.25,
+    "meeting_audio_enabled": True,
+    "meeting_volume": 0.7,
+    "spatial_audio_enabled": True,
+    "voice_muted_employees": [],                 # list[str] employee ids
+    "voice_focus_employee": "",                 # listen to one employee; empty = all
 }
 
 SETTING_LIMITS: dict[str, tuple[float, float]] = {
@@ -63,6 +73,9 @@ SETTING_LIMITS: dict[str, tuple[float, float]] = {
     "max_concurrency": (1, 8),
     "reports_limit": (20, 1000),
     "conversations_spatial_range": (2, 30),
+    "voice_volume": (0.0, 1.0),
+    "ambient_volume": (0.0, 1.0),
+    "meeting_volume": (0.0, 1.0),
 }
 
 SETTING_ENUMS: dict[str, set[str]] = {
@@ -71,6 +84,18 @@ SETTING_ENUMS: dict[str, set[str]] = {
     "conversations_language": {"ar", "en", "mixed"},
     "conversations_mode": {"event-driven"},
 }
+
+BOOL_SETTINGS = {
+    "auto_recover",
+    "run_tests_requires_approval",
+    "conversations_ambient_enabled",
+    "voice_enabled",
+    "ambient_enabled",
+    "meeting_audio_enabled",
+    "spatial_audio_enabled",
+}
+STRING_SETTINGS = {"voice_focus_employee"}
+LIST_SETTINGS = {"voice_muted_employees"}
 
 
 class Company:
@@ -88,12 +113,15 @@ class Company:
         self.runner = None  # set in init to avoid circular import
         self.conversations = ConversationEngine(publish=self.publish)
         self.presentations = PresentationService(publish=self.publish)
+        self.voices = VoiceIdentityManager()
+        self.tts = TTSService(self.voices)
 
     # ------------------------------------------------------------------ setup
     async def init(self) -> None:
         from app.agents.runner import AgentRunner  # local import avoids cycle
 
         ensure_schema()
+        self.voices.ensure_profiles()
 
         health = await ollama.health()
         detected: list[str] = []
@@ -204,10 +232,16 @@ class Company:
 
     @staticmethod
     def _coerce_setting(key: str, value: Any) -> Any:
-        if key in {"auto_recover", "run_tests_requires_approval", "conversations_ambient_enabled", "voice_enabled"}:
+        if key in BOOL_SETTINGS:
             if isinstance(value, str):
                 return value.strip().lower() in {"1", "true", "yes", "on"}
             return bool(value)
+        if key in STRING_SETTINGS:
+            return str(value or "").strip()[:120]
+        if key in LIST_SETTINGS:
+            if not isinstance(value, list):
+                raise ValueError(f"invalid value for {key}")
+            return [str(v).strip()[:120] for v in value if str(v).strip()][:50]
         if key in SETTING_ENUMS:
             raw = str(value).strip().lower()
             if raw not in SETTING_ENUMS[key]:
@@ -215,7 +249,7 @@ class Company:
             return raw
         lowest, highest = SETTING_LIMITS[key]
         number = float(value)
-        if key == "temperature":
+        if key in {"temperature", "voice_volume", "ambient_volume", "meeting_volume"}:
             return round(min(highest, max(lowest, number)), 3)
         return int(min(highest, max(lowest, number)))
 
