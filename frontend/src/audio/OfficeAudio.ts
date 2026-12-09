@@ -47,11 +47,14 @@ export class OfficeAudio {
   private unlocked = false;
   private readonly panners = new Map<string, PannerNode>();
   private readonly gains = new Map<string, GainNode>();
-  private readonly lastSpokenAt = new Map<string, number>();
+  private readonly lastSpoken = new Map<string, { text: string; at: number }>();
   private queue: Promise<void> = Promise.resolve();
   private currentSource: AudioBufferSourceNode | null = null;
   private currentSpeaker: string | null = null;
   private speaking: SpeakerState | null = null;
+
+  /** Fired when a clip actually starts playing (used to sync captions). */
+  onSpeakStart: ((employeeId: string, text: string) => void) | null = null;
 
   readonly settings: AudioSettings = {
     enabled: false,
@@ -174,12 +177,30 @@ export class OfficeAudio {
     return panner;
   }
 
+  setEmployeePosition(employeeId: string, x: number, y: number, z: number): void {
+    const panner = this.panners.get(employeeId);
+    if (!panner) return;
+    if (panner.positionX) {
+      panner.positionX.value = x;
+      panner.positionY.value = y;
+      panner.positionZ.value = z;
+    } else {
+      (
+        panner as unknown as { setPosition: (x: number, y: number, z: number) => void }
+      ).setPosition(x, y, z);
+    }
+  }
+
+  private isDuplicate(employeeId: string, text: string): boolean {
+    const last = this.lastSpoken.get(employeeId);
+    if (!last) return false;
+    return last.text === text && Date.now() - last.at < 60_000;
+  }
+
   private canPlayEmployee(employeeId: string): boolean {
     if (!this.settings.enabled || !this.unlocked) return false;
     if (this.settings.muted.has(employeeId)) return false;
     if (this.settings.focusEmployee && this.settings.focusEmployee !== employeeId) return false;
-    const last = this.lastSpokenAt.get(employeeId) ?? 0;
-    if (Date.now() - last < 1200) return false; // avoid stutter/replay loops
     return true;
   }
 
@@ -187,15 +208,31 @@ export class OfficeAudio {
     if (!this.canPlayEmployee(employeeId)) return null;
     const clean = text.replace(/\s+/g, " ").trim();
     if (!clean) return null;
-    let response: SpeechResponse;
-    try {
-      response = await api.speak(employeeId, clean.slice(0, 420));
-    } catch {
-      return null; // TTS unavailable or text not speakable: stay text-only.
-    }
-    this.lastSpokenAt.set(employeeId, Date.now());
-    this.queue = this.queue.then(() => this.playClip(employeeId, response)).catch(() => undefined);
-    return response;
+    if (this.isDuplicate(employeeId, clean)) return null;
+
+    let result: SpeechResponse | null = null;
+    // One serialized pipeline: synthesize then play each line to completion so
+    // queued multi-turn conversations never cut each other off or reorder.
+    this.queue = this.queue
+      .then(async () => {
+        if (!this.canPlayEmployee(employeeId)) return;
+        if (this.isDuplicate(employeeId, clean)) return;
+        let response: SpeechResponse;
+        try {
+          response = await api.speak(employeeId, clean.slice(0, 420));
+        } catch {
+          return; // TTS unavailable or not speakable: stay text-only.
+        }
+        this.lastSpoken.set(employeeId, { text: clean, at: Date.now() });
+        result = response;
+        this.onSpeakStart?.(employeeId, clean);
+        await this.playClip(employeeId, response);
+        // Small natural gap between consecutive speakers.
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 140));
+      })
+      .catch(() => undefined);
+    await this.queue;
+    return result;
   }
 
   private async playClip(employeeId: string, response: SpeechResponse): Promise<void> {
@@ -220,14 +257,25 @@ export class OfficeAudio {
     this.currentSource = source;
     this.currentSpeaker = employeeId;
     this.speaking = { employeeId, until: performance.now() + buffer.duration * 1000, level: 1 };
-    source.onended = () => {
-      if (this.currentSource === source) {
-        this.currentSource = null;
-        this.currentSpeaker = null;
-        this.speaking = null;
-      }
-    };
-    source.start();
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      source.onended = () => {
+        if (this.currentSource === source) {
+          this.currentSource = null;
+          this.currentSpeaker = null;
+          this.speaking = null;
+        }
+        finish();
+      };
+      // Safety net: never let a stuck node block the whole queue.
+      window.setTimeout(finish, Math.max(800, buffer.duration * 1000 + 1200));
+      source.start();
+    });
   }
 
   private async fetchBuffer(url: string): Promise<AudioBuffer | null> {

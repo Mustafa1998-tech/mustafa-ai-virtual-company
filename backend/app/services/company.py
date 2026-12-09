@@ -55,6 +55,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "conversations_dialogue_style": "mixed",    # natural|professional|mixed
     "conversations_language": "mixed",          # ar|en|mixed
     "conversations_mode": "event-driven",       # event-driven only
+    "meetings_live_dialogue_enabled": True,      # real grounded dialogue when an agenda exists
     "voice_enabled": False,                      # Master switch: no audio before user opt-in
     "voice_volume": 0.85,
     "ambient_enabled": True,
@@ -89,6 +90,7 @@ BOOL_SETTINGS = {
     "auto_recover",
     "run_tests_requires_approval",
     "conversations_ambient_enabled",
+    "meetings_live_dialogue_enabled",
     "voice_enabled",
     "ambient_enabled",
     "meeting_audio_enabled",
@@ -109,7 +111,11 @@ class Company:
         self._ollama_cache: dict[str, Any] | None = None
         self._ollama_cache_at: float = 0.0
         self._models: list[dict[str, Any]] = []
+        self._conversation_model_name: str = ""
         self._settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
+        # Tracked fire-and-forget tasks (ambient/meeting dialogue) so they are
+        # cancelled cleanly on shutdown instead of leaking.
+        self._background: set[asyncio.Task[Any]] = set()
         self.runner = None  # set in init to avoid circular import
         self.conversations = ConversationEngine(publish=self.publish)
         self.presentations = PresentationService(publish=self.publish)
@@ -135,6 +141,7 @@ class Company:
 
         preferred = next((m for m in PREFERRED_MODELS if m in detected), detected[0] if detected else "")
         fast = "qwen2.5:3b" if "qwen2.5:3b" in detected else preferred
+        self._conversation_model_name = fast
         with SessionLocal() as db:
             existing = db.scalars(select(Employee)).all()
             if not existing:
@@ -662,6 +669,27 @@ class Company:
                 data={"meeting_id": meeting_id, "participants": valid, "agenda": agenda},
             )
         )
+        model = self._conversation_model()
+        if (
+            agenda.strip()
+            and len(valid) >= 2
+            and model
+            and self.setting("meetings_live_dialogue_enabled", True)
+        ):
+            self._spawn(
+                self.conversations.generate_conversation(
+                    trigger="meeting.started",
+                    employee_ids=valid[:3],
+                    topic=f"اجتماع: {title}"[:240],
+                    context="جدول أعمال الاجتماع:\n" + agenda[:1500],
+                    kind="meeting",
+                    language=self.setting("conversations_language", "mixed"),
+                    style="professional",
+                    model=model,
+                    max_turns=6,
+                ),
+                name=f"meeting-dialogue-{meeting_id}",
+            )
         return meeting
 
     async def end_meeting(
@@ -902,37 +930,95 @@ class Company:
 
     # ------------------------------------------------------------------ cleanup
 
-    async def maybe_ambient_for_task(self, task: Any, *, outcome: str) -> None:
-        """Event-driven ambient/work chat seeded from a real task outcome.
+    def _conversation_model(self) -> str:
+        """Fast local model for short dialogue; discovered live from Ollama."""
+        names = {str(m.get("name")) for m in self._models}
+        for candidate in ("qwen2.5:3b", *PREFERRED_MODELS):
+            if candidate in names:
+                return candidate
+        if self._conversation_model_name:
+            return self._conversation_model_name
+        return ""
 
-        Conservative: uses existing conversation guards and never invents facts.
+    def _spawn(self, coro: Any, *, name: str) -> None:
+        """Run a fire-and-forget coroutine with tracking for clean shutdown."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(coro, name=name)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def maybe_ambient_for_task(self, task: Any, *, outcome: str) -> None:
+        """Event-driven work chat grounded in a real task outcome.
+
+        Uses the real stored result/error as context, never invents facts, and
+        runs generation in the background so task completion is not delayed.
         """
         if not self.setting("conversations_ambient_enabled", True):
             return
+        if outcome not in {"completed", "failed"}:
+            return
+        model = self._conversation_model()
+        if not model:
+            return
         try:
+            task_id = getattr(task, "id", None)
             with SessionLocal() as db:
-                assignee = db.get(Employee, task.assigned_to) if task.assigned_to else None
-                peer = db.scalars(select(Employee).where(Employee.id != task.assigned_to, Employee.online == True, Employee.archived == False)).first()
+                row = db.get(Task, task_id) if task_id else None
+                assignee_id = row.assigned_to if row else getattr(task, "assigned_to", None)
+                assignee = db.get(Employee, assignee_id) if assignee_id else None
+                peer = None
+                if assignee_id:
+                    peer = db.scalars(
+                        select(Employee).where(
+                            Employee.id != assignee_id,
+                            Employee.online == True,  # noqa: E712
+                            Employee.archived == False,  # noqa: E712
+                        )
+                    ).first()
+                title = ((row.title if row else getattr(task, "title", "")) or "").strip()[:120]
+                result = ((row.result if row else "") or "").strip()
+                error = ((row.error if row else "") or "").strip()
             if not assignee or not peer:
                 return
             if outcome == "completed":
-                topic = f"????? ????: {task.title[:80]}"
-                ctx = f"?????? ?????? {assignee.name}. ???? ????? ?????? ?????."
-            elif outcome == "failed":
-                topic = f"?????? ???? ????: {task.title[:80]}"
-                ctx = f"?????? ????? ?? {assignee.name}. ?????? ??? ?? ???? ??? ????? ???????."
+                topic = f"متابعة إنجاز: {title}"
+                parts = [f"أنجز {assignee.name} مهمة «{title}»."]
+                if result:
+                    parts.append("ملخص حقيقي مسجّل من المهمة: " + result[:700])
+                context = "\n".join(parts)
+                style = "mixed"
             else:
-                return
-            await self.conversations.suggest_ambient_conversation(
-                trigger=f"task.{outcome}",
-                employee_ids=[assignee.id, peer.id],
-                topic=topic,
-                context=ctx,
-                task_id=task.id,
+                topic = f"مناقشة تعثّر مهمة: {title}"
+                parts = [f"تعثّرت مهمة «{title}» لدى {assignee.name}."]
+                if error:
+                    parts.append("الخطأ المسجّل: " + error[:700])
+                context = "\n".join(parts)
+                style = "professional"
+            self._spawn(
+                self.conversations.generate_conversation(
+                    trigger=f"task.{outcome}",
+                    employee_ids=[assignee.id, peer.id],
+                    topic=topic,
+                    context=context,
+                    task_id=task_id,
+                    kind="ambient",
+                    language=self.setting("conversations_language", "mixed"),
+                    style=style,
+                    model=model,
+                ),
+                name=f"ambient-conversation-{task_id or 'task'}",
             )
         except Exception:
             logger.debug("ambient conversation skipped", exc_info=True)
+
     async def shutdown(self) -> None:
+        for task in list(self._background):
+            task.cancel()
+        if self._background:
+            await asyncio.gather(*self._background, return_exceptions=True)
         if self.runner:
             await self.runner.cancel_all()
 

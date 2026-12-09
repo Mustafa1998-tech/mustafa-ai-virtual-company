@@ -274,6 +274,12 @@ export class OfficeScene {
     return { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z, yaw: Math.atan2(dx, dz) };
   }
 
+  /** Live head position for spatial audio (follows walking/handoff/meeting). */
+  getAvatarAudioPosition(id: string): { x: number; y: number; z: number } | null {
+    const position = this.avatars.getHeadPosition(id, this.projected);
+    return position ? { x: position.x, y: position.y, z: position.z } : null;
+  }
+
   /** Real A2A handoff: walk to the colleague's desk, talk, then return. */
   handoff(fromId: string, toId: string, seconds = 8): void {
     this.avatars.visit(fromId, toId, seconds);

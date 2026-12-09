@@ -45,6 +45,7 @@ from app.models.schemas import (
     BreakUpdate,
     EmployeeUpdate,
     ConversationEnd,
+    ConversationGenerate,
     ConversationMessageCreate,
     ConversationStart,
     PresentationAction,
@@ -1181,6 +1182,31 @@ async def start_conversation(body: ConversationStart) -> dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    return conv
+
+
+@router.post("/conversations/generate", status_code=201)
+async def generate_conversation(body: ConversationGenerate) -> dict[str, Any]:
+    model = company._conversation_model()
+    if not model:
+        raise HTTPException(503, "لا يوجد نموذج محلي متاح لتوليد الحوار.")
+    conv = await company.conversations.generate_conversation(
+        trigger=body.trigger,
+        employee_ids=body.participants,
+        topic=body.topic,
+        context=body.context,
+        task_id=body.task_id,
+        kind=body.kind,
+        language=body.language,
+        style=body.style,
+        model=model,
+        max_turns=body.max_turns,
+    )
+    if not conv:
+        raise HTTPException(
+            409,
+            "تعذّر توليد محادثة صالحة الآن (النموذج غير متاح أو حارس المحادثات رفض أو الناتج غير مطابق).",
+        )
     return conv
 
 

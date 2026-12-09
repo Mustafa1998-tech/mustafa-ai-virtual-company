@@ -153,6 +153,21 @@ class ConversationEnd(BaseModel):
     reason: str = Field(default="completed", max_length=120)
 
 
+class ConversationGenerate(BaseModel):
+    kind: str = Field(
+        default="ambient",
+        pattern=r"^(ambient|work_discussion|meeting|direct|manager_announcement|emergency_alert)$",
+    )
+    trigger: str = Field(default="manual", max_length=120)
+    topic: str = Field(min_length=1, max_length=240)
+    context: str = Field(default="", max_length=2000)
+    participants: list[str] = Field(min_length=2, max_length=3)
+    task_id: str | None = Field(default=None, max_length=40)
+    language: str = Field(default="mixed", pattern=r"^(ar|en|mixed)$")
+    style: str = Field(default="natural", pattern=r"^(natural|professional|mixed)$")
+    max_turns: int = Field(default=6, ge=3, le=8)
+
+
 class PresentationSlide(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     content: str = Field(default="", max_length=4000)

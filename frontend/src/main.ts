@@ -60,6 +60,9 @@ let refreshTimer: number | null = null;
 let initialised = false;
 const officeAudio = new OfficeAudio();
 let audioPanel: HTMLElement | null = null;
+let speakingNote: HTMLElement | null = null;
+let audioSpeakingId: string | null = null;
+let audioSpeakingLabel = "";
 
 function setProgress(value: number, note: string): void {
   loadingBar.style.width = `${Math.round(value * 100)}%`;
@@ -145,6 +148,7 @@ function mountAudioUi(): void {
       <div class="audio-note">STT: استخدم زر الميكروفون إن كان المتصفح يدعمه.</div>
       <button type="button" id="audio-exec-mic" class="audio-preset">ميكروفون</button>
     </div>
+    <div class="audio-note" id="audio-speaking">لا متحدث الآن</div>
     <div class="audio-note" id="audio-status-note">لا يعمل الصوت قبل تفاعلك. الأصوات مولدة محلياً.</div>`;
   document.body.appendChild(panel);
   audioPanel = panel;
@@ -163,6 +167,11 @@ function mountAudioUi(): void {
   const execSend = panel.querySelector<HTMLButtonElement>("#audio-exec-send")!;
   const execMic = panel.querySelector<HTMLButtonElement>("#audio-exec-mic")!;
   const statusNote = panel.querySelector<HTMLElement>("#audio-status-note")!;
+  speakingNote = panel.querySelector<HTMLElement>("#audio-speaking");
+  officeAudio.onSpeakStart = (employeeId, text) => {
+    const employee = (snapshot?.employees ?? []).find((e) => e.id === employeeId);
+    showSpeechCaption(employee?.name ?? employeeId, text);
+  };
 
   btn.addEventListener("click", () => { panel.classList.toggle("hidden"); });
   panel.querySelector(".audio-close")?.addEventListener("click", () => panel.classList.add("hidden"));
@@ -232,9 +241,7 @@ function mountAudioUi(): void {
     syncBtn();
     showSpeechCaption("المدير التنفيذي", text);
     scene.flash(id, "talking", 3);
-    scene.setSpeaking(id, 1);
-    const res = await officeAudio.speak(id, text);
-    window.setTimeout(() => scene.setSpeaking(id, 0), ((res?.clip.duration ?? 2.5) * 1000) + 200);
+    await officeAudio.speak(id, text);
   });
 
   execSend.addEventListener("click", async () => {
@@ -295,9 +302,31 @@ function startAudioLoop(): void {
     if (initialised) {
       const cam = scene.getCameraState();
       officeAudio.setListener(cam.x, cam.y, cam.z, cam.yaw);
+      // Panners follow real avatar head positions (desk, handoff, meeting room).
+      for (const employee of snapshot?.employees ?? []) {
+        const pos = scene.getAvatarAudioPosition(employee.id);
+        if (pos) officeAudio.setEmployeePosition(employee.id, pos.x, pos.y, pos.z);
+      }
       const speaker = officeAudio.activeSpeaker;
-      // decay speaking indicator for non-active avatars is handled by timeout; keep active one alive
-      if (speaker) scene.setSpeaking(speaker.employeeId, 1);
+      const activeId = speaker?.employeeId ?? null;
+      if (audioSpeakingId && audioSpeakingId !== activeId) scene.setSpeaking(audioSpeakingId, 0);
+      if (activeId) {
+        if (audioSpeakingId !== activeId) scene.flash(activeId, "talking", 3);
+        scene.setSpeaking(activeId, 1);
+      }
+      audioSpeakingId = activeId;
+      if (speakingNote) {
+        const employee = activeId
+          ? (snapshot?.employees ?? []).find((e) => e.id === activeId)
+          : null;
+        const label = activeId
+          ? `يتحدث الآن: ${employee?.name ?? activeId}`
+          : "لا متحدث الآن";
+        if (label !== audioSpeakingLabel) {
+          audioSpeakingLabel = label;
+          speakingNote.textContent = label;
+        }
+      }
     }
     window.requestAnimationFrame(tick);
   };
@@ -341,13 +370,10 @@ async function speakConversationMessage(data: Record<string, unknown>): Promise<
   const kind = String(message.kind ?? "text");
   if (!speakerId || speakerId === "system" || !content || kind === "system") return;
   const name = String(message.speaker_name ?? speakerId);
-  showSpeechCaption(name, content);
-  scene.flash(speakerId, "talking", Math.min(10, Math.max(2.5, content.length * 0.06)));
-  scene.setSpeaking(speakerId, 1);
+  // When audio actually plays, the caption is shown at clip start (onSpeakStart)
+  // so it stays in sync with the voice. Otherwise fall back to text-only.
   const res = await officeAudio.speak(speakerId, content);
-  if (!res) scene.setSpeaking(speakerId, 0);
-  const duration = res?.clip.duration ?? 2.5;
-  window.setTimeout(() => scene.setSpeaking(speakerId, 0), duration * 1000 + 200);
+  if (!res) showSpeechCaption(name, content);
 }
 
 function handleEvent(event: LiveEvent): void {
@@ -355,6 +381,16 @@ function handleEvent(event: LiveEvent): void {
   const data = (event.data ?? {}) as Record<string, unknown>;
   if (event.type === "conversation.message") {
     void speakConversationMessage(data);
+  } else if (event.type === "conversation.started") {
+    const conversation = (data.conversation ?? {}) as Record<string, unknown>;
+    const participants = Array.isArray(conversation.participants)
+      ? conversation.participants.map((item) => String(item))
+      : [];
+    const kind = String(conversation.kind ?? "");
+    // Two-person work chats: the initiator really walks to the colleague's desk.
+    if (participants.length >= 2 && ["ambient", "work_discussion", "direct"].includes(kind)) {
+      scene.handoff(participants[0], participants[1], 7);
+    }
   }
   if (event.employee_id) {
     const id = event.employee_id;
