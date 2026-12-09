@@ -95,6 +95,14 @@ function applySnapshot(next: Snapshot): void {
   shell.render(next);
   officeAudio.syncEmployees(next.employees.filter((e) => !e.archived));
   syncAudioSettings(next);
+  // The company TV always mirrors the active real presentation, if any.
+  const presentations = next.presentations ?? [];
+  const activePresentation =
+    presentations.find((item) => item.status === "in_progress") ??
+    presentations.find((item) => item.status === "ready") ??
+    presentations[0] ??
+    null;
+  scene.setShowcasePresentation(activePresentation);
 }
 
 async function refresh(): Promise<void> {
@@ -378,6 +386,10 @@ async function speakConversationMessage(data: Record<string, unknown>): Promise<
 
 function handleEvent(event: LiveEvent): void {
   shell.notifyEvent(event);
+  if (event.type.startsWith("presentation.")) {
+    // Slide changes, new presentations and CEO decisions all update the TV.
+    void refresh();
+  }
   const data = (event.data ?? {}) as Record<string, unknown>;
   if (event.type === "conversation.message") {
     void speakConversationMessage(data);

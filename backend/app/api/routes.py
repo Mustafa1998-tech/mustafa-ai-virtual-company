@@ -1577,24 +1577,76 @@ async def set_presentation_slide(presentation_id: str, body: PresentationAction)
         raise HTTPException(400, str(exc)) from exc
 
 
+async def _route_presentation_feedback(
+    presentation: dict[str, Any],
+    *,
+    note: str,
+    decision: str | None,
+) -> str | None:
+    """Deliver CEO notes on a showcase to its real presenter as a task.
+
+    The presenter (the developer by default) receives the notes as actionable
+    work instead of a dead comment. Returns the created task id, if any.
+    """
+    cleaned = (note or "").strip()
+    if not cleaned and decision not in {"changes_requested", "rejected"}:
+        return None
+    presenter_id = str(presentation.get("presenter_employee_id") or "")
+    if not presenter_id or company.stopped:
+        return None
+    with SessionLocal() as db:
+        presenter = db.get(Employee, presenter_id)
+        if presenter is None or presenter.archived:
+            return None
+        presenter_name = presenter.name
+    task = company.create_task(
+        title=f"ملاحظات على العرض: {presentation.get('title', '')}"[:240],
+        description=(
+            f"ملاحظات المدير التنفيذي على العرض «{presentation.get('title', '')}» "
+            f"({presentation.get('id', '')}) المقدّم من {presenter_name}.\n"
+            f"القرار: {decision or presentation.get('ceo_decision') or 'pending'}\n"
+            f"الملاحظات: {cleaned or 'طلب تعديلات دون نص إضافي'}\n"
+            f"رابط العرض: {presentation.get('app_url') or 'غير متوفر'}\n"
+            "عالج الملاحظات، حدّث العرض أو الملفات المعنية، ثم أبلغ المدير التنفيذي بالنتيجة."
+        ),
+        acceptance="معالجة كل ملاحظة موثقة وتحديث العرض أو الملفات المعنية.",
+        assigned_to=presenter_id,
+        created_by="ceo",
+        priority=1,
+    )
+    await company.assign_task(task, message=f"ملاحظات المدير التنفيذي على العرض: {presentation.get('title', '')}")
+    return task.id
+
+
 @router.post("/presentations/{presentation_id}/complete")
 async def complete_presentation(presentation_id: str, body: PresentationAction | None = None) -> dict[str, Any]:
+    note = body.note if body else ""
+    decision = body.decision if body else None
     try:
-        return await company.presentations.complete(
+        presentation = await company.presentations.complete(
             presentation_id,
-            note=(body.note if body else ""),
-            decision=(body.decision if body else None),
+            note=note,
+            decision=decision,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    feedback_task_id = await _route_presentation_feedback(
+        presentation, note=note, decision=decision
+    )
+    return {**presentation, "feedback_task_id": feedback_task_id}
 
 
 @router.post("/presentations/{presentation_id}/cancel")
 async def cancel_presentation(presentation_id: str, body: PresentationAction | None = None) -> dict[str, Any]:
+    note = body.note if body else ""
     try:
-        return await company.presentations.cancel(presentation_id, note=(body.note if body else ""))
+        presentation = await company.presentations.cancel(presentation_id, note=note)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    feedback_task_id = await _route_presentation_feedback(
+        presentation, note=note, decision=None
+    )
+    return {**presentation, "feedback_task_id": feedback_task_id}
 
 # ------------------------------------------------------------------------- settings
 @router.get("/settings")

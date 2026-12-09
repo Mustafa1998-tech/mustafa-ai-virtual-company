@@ -7,7 +7,7 @@ import {
   makeOutdoorTexture,
   makeRugTexture,
   makeScreenTexture,
-  makeTvTexture,
+  makeShowcaseTexture,
   makeWallLogoTexture,
 } from "./textures";
 
@@ -26,6 +26,7 @@ export interface OfficeRefs {
   dynamicWorkstations: Map<string, THREE.Group>;
   materials: OfficeMaterials;
   tvScreen: THREE.Mesh;
+  tvUpdate: (data: import("./textures").TvShowcaseData | null) => void;
 }
 
 function place<T extends THREE.Object3D>(object: T, x: number, y: number, z: number, ry = 0): T {
@@ -543,7 +544,8 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
     chair.rotation.y = side > 0 ? 0 : Math.PI;
     group.add(chair);
   }
-  const tvMaterial = new THREE.MeshBasicMaterial({ map: makeTvTexture(), toneMapped: false });
+  const tv = makeShowcaseTexture();
+  const tvMaterial = new THREE.MeshBasicMaterial({ map: tv.texture, toneMapped: false });
   box(group, materials.black, 2.9, 1.66, 0.08, 9.2, 1.95, -9.92);
   const tvScreen = plane(group, tvMaterial, 2.7, 1.48, 9.2, 1.95, -9.87);
   tvScreen.name = "showcase-tv";
@@ -734,6 +736,7 @@ export function buildOffice(materials: OfficeMaterials): OfficeRefs {
     dynamicWorkstations: new Map(),
     materials,
     tvScreen,
+    tvUpdate: tv.update,
   };
 }
 

@@ -162,8 +162,53 @@ export function makeCoffeeSignTexture(): THREE.CanvasTexture {
   return finish(element);
 }
 
-export function makeTvTexture(): THREE.CanvasTexture {
-  const [element, ctx] = canvas(1280, 720);
+export interface TvShowcaseData {
+  title: string;
+  slideTitle: string;
+  slideContent: string;
+  presenter: string;
+  project: string;
+  index: number;
+  total: number;
+  status: string;
+  appUrl: string;
+}
+
+const TV_STATUS_LABELS: Record<string, string> = {
+  draft: "مسودة",
+  scheduled: "مجدول",
+  ready: "جاهز",
+  in_progress: "قيد العرض",
+  completed: "مكتمل",
+  failed: "فاشل",
+  cancelled: "ملغى",
+  awaiting_approval: "بانتظار الموافقة",
+};
+
+function wrapCanvasLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+): string[] {
+  const words = (text || "").replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width > maxWidth && current) {
+      lines.push(current);
+      current = word;
+      if (lines.length >= maxLines) return lines;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current && lines.length < maxLines) lines.push(current);
+  return lines;
+}
+
+function drawTvBackdrop(ctx: CanvasRenderingContext2D): void {
   const gradient = ctx.createLinearGradient(0, 0, 1280, 720);
   gradient.addColorStop(0, "#041a36");
   gradient.addColorStop(0.55, "#0a3b74");
@@ -191,10 +236,15 @@ export function makeTvTexture(): THREE.CanvasTexture {
   ctx.fillStyle = "rgba(255,255,255,0.13)";
   for (let i = 0; i < 13; i += 1) {
     ctx.beginPath();
-    ctx.arc(930 + (i * 71) % 290, 120 + (i * 53) % 500, 2.2, 0, Math.PI * 2);
+    ctx.arc(930 + ((i * 71) % 290), 120 + ((i * 53) % 500), 2.2, 0, Math.PI * 2);
     ctx.fill();
   }
+}
 
+function drawTvIdle(ctx: CanvasRenderingContext2D): void {
+  drawTvBackdrop(ctx);
+  ctx.direction = "ltr";
+  ctx.textAlign = "left";
   ctx.fillStyle = "#ffffff";
   ctx.font = "600 86px Poppins, Arial, sans-serif";
   ctx.fillText("Innovation", 80, 320);
@@ -203,7 +253,78 @@ export function makeTvTexture(): THREE.CanvasTexture {
   ctx.fillText("Together", 80, 412);
   ctx.fillStyle = "#33b3ff";
   ctx.fillRect(84, 448, 190, 7);
-  return finish(element);
+}
+
+function drawTvShowcase(ctx: CanvasRenderingContext2D, data: TvShowcaseData): void {
+  drawTvBackdrop(ctx);
+  ctx.direction = "rtl";
+  ctx.textAlign = "right";
+
+  // Header: company + live status.
+  ctx.fillStyle = "rgba(255,255,255,0.72)";
+  ctx.font = "500 24px Tajawal, Arial, sans-serif";
+  ctx.fillText("Mustafa AI Virtual Company", 1200, 62);
+  const status = TV_STATUS_LABELS[data.status] || data.status;
+  ctx.fillStyle = data.status === "in_progress" ? "#2eea86" : "#ffc861";
+  ctx.font = "600 24px Tajawal, Arial, sans-serif";
+  ctx.fillText(status, 120, 62);
+
+  // Slide title.
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 48px Tajawal, Arial, sans-serif";
+  const titleLines = wrapCanvasLines(ctx, data.slideTitle || data.title, 1120, 2);
+  let y = 140;
+  for (const line of titleLines) {
+    ctx.fillText(line, 1200, y);
+    y += 58;
+  }
+  ctx.fillStyle = "#33b3ff";
+  ctx.fillRect(1010, y, 190, 6);
+  y += 46;
+
+  // Slide content.
+  ctx.fillStyle = "rgba(255,255,255,0.9)";
+  ctx.font = "400 26px Tajawal, Arial, sans-serif";
+  const contentLines = wrapCanvasLines(ctx, data.slideContent, 1120, 12);
+  for (const line of contentLines) {
+    ctx.fillText(line, 1200, y);
+    y += 36;
+  }
+
+  // Footer: presenter is the real owner of the presentation.
+  ctx.fillStyle = "rgba(255,255,255,0.78)";
+  ctx.font = "500 24px Tajawal, Arial, sans-serif";
+  const slideLabel = data.total ? `شريحة ${data.index + 1} من ${data.total}` : "شريحة واحدة";
+  ctx.fillText(`يقدّم: ${data.presenter || "—"}`, 1200, 668);
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  ctx.fillText(slideLabel, 120, 668);
+  if (data.project) {
+    ctx.fillStyle = "rgba(255,255,255,0.6)";
+    ctx.fillText(data.project, 640, 668);
+  }
+  const progress = data.total ? (data.index + 1) / data.total : 1;
+  ctx.fillStyle = "rgba(255,255,255,0.16)";
+  ctx.fillRect(120, 690, 1080, 6);
+  ctx.fillStyle = "#2eea86";
+  ctx.fillRect(1200 - 1080 * progress, 690, 1080 * progress, 6);
+}
+
+export function makeShowcaseTexture(): {
+  texture: THREE.CanvasTexture;
+  update: (data: TvShowcaseData | null) => void;
+} {
+  const [element, ctx] = canvas(1280, 720);
+  const texture = finish(element);
+  const update = (data: TvShowcaseData | null): void => {
+    if (data) {
+      drawTvShowcase(ctx, data);
+    } else {
+      drawTvIdle(ctx);
+    }
+    texture.needsUpdate = true;
+  };
+  update(null);
+  return { texture, update };
 }
 
 export function makeScreenTexture(kind: "code" | "dashboard" | "terminal" | "qa"): THREE.CanvasTexture {

@@ -1874,6 +1874,7 @@ export class UiShell {
               <button class="btn btn-ghost" data-action="showcase-status" data-id="${esc(p.id)}" data-status="scheduled">جدولة</button>
               <button class="btn btn-ghost" data-action="showcase-status" data-id="${esc(p.id)}" data-status="ready">جاهز</button>
               <button class="btn btn-primary" data-action="showcase-status" data-id="${esc(p.id)}" data-status="start">بدء العرض</button>
+              ${safeUrl ? `<button class="btn btn-ghost" data-action="showcase-browser" data-url="${esc(safeUrl)}">فتح في المتصفح</button>` : ""}
               <button class="btn btn-ghost" data-action="showcase-prev" data-id="${esc(p.id)}">السابق</button>
               <button class="btn btn-ghost" data-action="showcase-next" data-id="${esc(p.id)}">التالي</button>
               <button class="btn btn-ghost" data-action="showcase-complete" data-id="${esc(p.id)}" data-decision="approved">اعتماد</button>
@@ -1907,7 +1908,7 @@ export class UiShell {
         </div>`;
     };
 
-    const employeeOptions = employees.filter((e) => !e.archived).map((e) => `<option value="${esc(e.id)}">${esc(e.name)} — ${esc(e.title || "")}</option>`).join("");
+    const employeeOptions = employees.filter((e) => !e.archived).map((e) => `<option value="${esc(e.id)}" ${e.id === "developer" ? "selected" : ""}>${esc(e.name)} — ${esc(e.title || "")}</option>`).join("");
     this.openModal(`
       <section class="dialog wide" data-page="showcase" style="max-width:1400px">
         <div class="dialog-head">
@@ -1957,8 +1958,9 @@ export class UiShell {
         try {
           if (status === 'schedule' || status === 'ready' || status === 'start' || status === 'cancel') {
             const note = (this.modal?.querySelector('#showcase-note') as HTMLTextAreaElement | null)?.value || '';
-            await api.presentationAction(id, status as any, status === 'cancel' ? { note } : {});
-            this.toast('تم تحديث حالة العرض', 'success');
+            const result = await api.presentationAction(id, status as any, status === 'cancel' ? { note } : {});
+            const feedbackId = (result as any)?.feedback_task_id as string | null | undefined;
+            this.toast(feedbackId ? `تم التحديث وأُرسلت الملاحظات للمبرمج كمتطلب ${feedbackId}` : 'تم تحديث حالة العرض', 'success');
             await this.callbacks.onChanged();
             await this.openShowcase();
           }
@@ -1971,8 +1973,9 @@ export class UiShell {
         const decision = btn.dataset.decision || 'pending';
         const note = (this.modal?.querySelector('#showcase-note') as HTMLTextAreaElement | null)?.value || '';
         try {
-          await api.presentationAction(id, 'complete', { note, decision });
-          this.toast('تم حفظ قرار العرض', 'success');
+          const result = await api.presentationAction(id, 'complete', { note, decision });
+          const feedbackId = (result as any)?.feedback_task_id as string | null | undefined;
+          this.toast(feedbackId ? `تم حفظ القرار وأُرسلت الملاحظات للمبرمج كمتطلب ${feedbackId}` : 'تم حفظ قرار العرض', 'success');
           await this.callbacks.onChanged();
           await this.openShowcase();
         } catch (e) { this.toast(e instanceof Error ? e.message : 'فشل حفظ القرار', 'error'); }
@@ -1995,6 +1998,12 @@ export class UiShell {
         const idx = Number(btn.dataset.slide || '0');
         try { await api.presentationSlide(id, idx); await this.callbacks.onChanged(); await this.openShowcase(); }
         catch (e) { this.toast(e instanceof Error ? e.message : 'فشل تغيير الشريحة', 'error'); }
+      });
+    });
+    this.modal?.querySelectorAll<HTMLElement>('[data-action="showcase-browser"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const url = btn.dataset.url || '';
+        if (url) window.open(url, '_blank', 'noopener');
       });
     });
     this.modal?.querySelector<HTMLFormElement>('#showcase-form')?.addEventListener('submit', async (ev) => {

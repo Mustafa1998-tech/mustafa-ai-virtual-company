@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import type { Employee, Snapshot } from "../types";
+import type { Employee, Presentation, Snapshot } from "../types";
 import { AvatarManager } from "./AvatarManager";
 import { addDynamicWorkstation, buildOffice, type OfficeRefs } from "./buildOffice";
 import { createMaterials } from "./materials";
@@ -266,6 +266,32 @@ export class OfficeScene {
 
   setSpeaking(id: string, level: number): void {
     this.avatars.setSpeaking(id, level);
+  }
+
+  /** Mirror the active presentation onto the real 3D showcase TV. */
+  setShowcasePresentation(presentation: Presentation | null): void {
+    if (!presentation) {
+      this.refs.tvUpdate(null);
+      return;
+    }
+    const slides = Array.isArray(presentation.slides) ? presentation.slides : [];
+    const index = Math.max(
+      0,
+      Math.min(Number(presentation.current_slide ?? 0), Math.max(0, slides.length - 1)),
+    );
+    const slide = slides[index];
+    this.refs.tvUpdate({
+      title: presentation.title,
+      slideTitle: slide?.title || presentation.title,
+      slideContent: slide?.content || presentation.summary || "",
+      presenter:
+        presentation.presenter_name || presentation.presenter_employee_id || "",
+      project: presentation.project_name || "",
+      index: slides.length ? index : 0,
+      total: slides.length,
+      status: presentation.status,
+      appUrl: presentation.app_url || "",
+    });
   }
 
   getCameraState(): { x: number; y: number; z: number; yaw: number } {

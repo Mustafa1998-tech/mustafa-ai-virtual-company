@@ -1,6 +1,23 @@
 from __future__ import annotations
 
+import pytest
+
+from app.database.db import SessionLocal
+from app.database.models import Task
+from app.services.company import company
 from tests.conftest import client
+
+
+@pytest.fixture(autouse=True)
+def no_enqueue(monkeypatch):
+    """Presentations may spawn real feedback tasks; keep tests deterministic."""
+    monkeypatch.setattr(company, "enqueue", lambda task_id: None)
+    yield
+    with SessionLocal() as db:
+        db.query(Task).filter(Task.status.in_(["queued", "running"])).update(
+            {"status": "cancelled", "error": "test cleanup"}
+        )
+        db.commit()
 
 
 def _create_presentation(api, **overrides):
@@ -100,3 +117,36 @@ def test_presentation_validation_and_snapshot() -> None:
         data = snap.json()
         assert "presentations" in data
         assert any(item["id"] == pres["id"] for item in data["presentations"])
+
+
+def test_ceo_notes_are_routed_to_presenter_as_real_task() -> None:
+    with client() as api:
+        pres = _create_presentation(api).json()
+        api.patch(f"/api/presentations/{pres['id']}", json={"qa_status": "passed"})
+        api.post(f"/api/presentations/{pres['id']}/start")
+
+        done = api.post(
+            f"/api/presentations/{pres['id']}/complete",
+            json={
+                "note": "الواجهة تحتاج تحسين عرض المهام على الشاشة",
+                "decision": "changes_requested",
+            },
+        )
+        assert done.status_code == 200, done.text
+        feedback_id = done.json()["feedback_task_id"]
+        assert feedback_id
+
+        task = api.get(f"/api/tasks/{feedback_id}").json()
+        assert task["assigned_to"] == "developer"
+        assert "ملاحظات على العرض" in task["title"]
+        assert task["status"] == "queued"
+        assert "تحسين عرض المهام" in task["description"]
+
+        # Cancelling the presentation with a note also reaches the presenter.
+        second = _create_presentation(api, title="عرض ثانٍ").json()
+        cancelled = api.post(
+            f"/api/presentations/{second['id']}/cancel",
+            json={"note": "أعد تجهيز الشرائح"},
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["feedback_task_id"]
