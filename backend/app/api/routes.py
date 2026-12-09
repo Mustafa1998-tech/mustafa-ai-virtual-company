@@ -54,6 +54,7 @@ from app.models.schemas import (
     HireEmployeeRequest,
     MeetingCreate,
     MeetingEnd,
+    MemoryCreate,
     MessageCreate,
     OrchestrationCreate,
     MissionCreate,
@@ -63,15 +64,23 @@ from app.models.schemas import (
     SkillAttach,
     SkillCreate,
     TaskDecision,
+    TaskDependencyCreate,
     TaskReassign,
+    TaskScheduleUpdate,
     TaskUpdate,
     ShiftUpdate,
+    WorkflowCancel,
+    WorkflowCreate,
+    WorkflowRunCreate,
 )
 from app.services.company import company
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
 from app.services.ollama import OllamaError
+from app.services.memory import MemoryError
 from app.orchestration.orchestrator import OrchestrationError, Orchestrator
+from app.orchestration.scheduler import SchedulerError
+from app.workflows.engine import WorkflowError
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +100,106 @@ async def create_orchestration_plan(body: OrchestrationCreate) -> dict[str, Any]
     if root_task:
         await company.assign_task(root_task, message="تم إنشاء خطة Orchestrator مرتبطة بموظفين حقيقيين")
     return plan
+
+
+# ------------------------------------------------------------------------- workflows
+@router.get("/workflows/templates")
+async def workflow_templates() -> list[dict[str, Any]]:
+    return company.workflows.templates()
+
+
+@router.get("/workflows/runs")
+async def workflow_runs(workflow_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    return company.workflows.list_runs(workflow_id=workflow_id, limit=limit)
+
+
+@router.get("/workflows/runs/{run_id}")
+async def workflow_run(run_id: str) -> dict[str, Any]:
+    try:
+        return company.workflows.get_run(run_id)
+    except WorkflowError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/workflows/runs/{run_id}/cancel")
+async def cancel_workflow_run(run_id: str, body: WorkflowCancel | None = None) -> dict[str, Any]:
+    try:
+        return await company.workflows.cancel_run(run_id, (body.note if body else ""))
+    except WorkflowError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/workflows")
+async def list_workflows(limit: int = 100) -> list[dict[str, Any]]:
+    return company.workflows.list_workflows(limit=limit)
+
+
+@router.post("/workflows", status_code=201)
+async def create_workflow(body: WorkflowCreate) -> dict[str, Any]:
+    steps = [step.model_dump() for step in body.steps] if body.steps else None
+    try:
+        workflow = company.workflows.create(
+            name=body.name,
+            description=body.description,
+            steps=steps,
+            template_key=body.template_key,
+            created_by="ceo",
+        )
+    except WorkflowError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event(
+            "workflow.created",
+            message=f"أُنشئ سير عمل: {workflow['name']}",
+            data={"workflow_id": workflow["id"]},
+        )
+    )
+    return workflow
+
+
+@router.get("/workflows/{workflow_id}")
+async def get_workflow(workflow_id: str) -> dict[str, Any]:
+    try:
+        return company.workflows.get_workflow(workflow_id)
+    except WorkflowError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.delete("/workflows/{workflow_id}")
+async def delete_workflow(workflow_id: str) -> dict[str, Any]:
+    try:
+        deleted = company.workflows.delete_workflow(workflow_id)
+    except WorkflowError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "سير العمل غير موجود")
+    return {"ok": True}
+
+
+@router.post("/workflows/{workflow_id}/runs", status_code=201)
+async def start_workflow_run(workflow_id: str, body: WorkflowRunCreate | None = None) -> dict[str, Any]:
+    try:
+        run = await company.workflows.start_run(
+            workflow_id,
+            triggered_by=(body.triggered_by if body else "ceo"),
+            context=(body.context if body else ""),
+        )
+    except WorkflowError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return run
+
+
+@router.post("/workflows/templates/{template_key}/runs", status_code=201)
+async def start_template_run(template_key: str, body: WorkflowRunCreate | None = None) -> dict[str, Any]:
+    try:
+        run = await company.workflows.start_template_run(
+            template_key,
+            triggered_by=(body.triggered_by if body else "ceo"),
+            context=(body.context if body else ""),
+        )
+    except WorkflowError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return run
 
 
 @router.post("/workforce/attendance/clock-in/{employee_id}")
@@ -782,6 +891,8 @@ async def task_detail(task_id: str) -> dict[str, Any]:
             **company.task_dto(task),
             "pending_action": parse_pending_action(task.pending_action),
             "artifacts": artifacts,
+            "dependencies": company.scheduler.dependencies(task_id),
+            "dependents": company.scheduler.dependents(task_id),
             "children": [company.task_dto(c) for c in children],
             "tool_executions": [
                 {
@@ -861,6 +972,104 @@ async def delete_task(task_id: str) -> dict[str, Any]:
     return {"ok": True, "task_id": task_id}
 
 
+@router.get("/tasks/{task_id}/dependencies")
+async def task_dependencies(task_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        if not db.get(Task, task_id):
+            raise HTTPException(404, "المهمة غير موجودة")
+    return {
+        "task_id": task_id,
+        "depends_on": company.scheduler.dependencies(task_id),
+        "dependents": company.scheduler.dependents(task_id),
+    }
+
+
+@router.post("/tasks/{task_id}/dependencies", status_code=201)
+async def add_task_dependency(task_id: str, body: TaskDependencyCreate) -> dict[str, Any]:
+    try:
+        result = company.scheduler.add_dependency(task_id, body.depends_on_task_id)
+    except SchedulerError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event(
+            "task.dependency_added",
+            task_id=task_id,
+            message="أُضيفت اعتمادية حقيقية بين المهمتين",
+            data={"depends_on_task_id": body.depends_on_task_id},
+        )
+    )
+    with SessionLocal() as db:
+        task = db.get(Task, task_id)
+    return {**result, "status": task.status if task else result.get("status")}
+
+
+@router.delete("/tasks/{task_id}/dependencies/{depends_on_task_id}")
+async def remove_task_dependency(task_id: str, depends_on_task_id: str) -> dict[str, Any]:
+    removed = company.scheduler.remove_dependency(task_id, depends_on_task_id)
+    if not removed:
+        raise HTTPException(404, "الاعتمادية غير موجودة")
+    await company.publish(
+        event("task.dependency_removed", task_id=task_id, message="أُزيلت الاعتمادية")
+    )
+    return {"ok": True}
+
+
+@router.post("/tasks/{task_id}/schedule")
+async def schedule_task(task_id: str, body: TaskScheduleUpdate) -> dict[str, Any]:
+    try:
+        result = company.scheduler.schedule_task(task_id, body.scheduled_at)
+    except SchedulerError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event(
+            "task.scheduled",
+            task_id=task_id,
+            message=(
+                f"جُدولت المهمة للتنفيذ في {body.scheduled_at.isoformat()}"
+                if body.scheduled_at
+                else "أُزيلت جدولة المهمة"
+            ),
+            data={"scheduled_at": result.get("scheduled_at")},
+        )
+    )
+    if result.get("status") == "queued":
+        company.enqueue(task_id)
+    return result
+
+
+@router.get("/planning/graph")
+async def planning_graph(limit: int = 200) -> dict[str, Any]:
+    from app.database.models import TaskDependency
+
+    with SessionLocal() as db:
+        tasks = db.scalars(
+            select(Task).order_by(Task.created_at.desc()).limit(max(1, min(limit, 500)))
+        ).all()
+        task_ids = {task.id for task in tasks}
+        edges = [
+            {
+                "task_id": row.task_id,
+                "depends_on_task_id": row.depends_on_task_id,
+            }
+            for row in db.scalars(select(TaskDependency)).all()
+            if row.task_id in task_ids and row.depends_on_task_id in task_ids
+        ]
+        return {
+            "tasks": [company.task_dto(task) for task in tasks],
+            "dependencies": edges,
+            "waiting": [
+                company.task_dto(task)
+                for task in tasks
+                if task.status in {"blocked", "scheduled", "dependency_failed"}
+            ],
+            "scheduled": [
+                company.task_dto(task)
+                for task in tasks
+                if task.scheduled_at is not None
+            ],
+        }
+
+
 @router.get("/tasks/{task_id}/artifacts/{file_path:path}")
 async def task_artifact(task_id: str, file_path: str) -> FileResponse:
     with SessionLocal() as db:
@@ -892,6 +1101,68 @@ async def reject_task(task_id: str, body: TaskDecision) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return result
+
+
+# --------------------------------------------------------------------------- memory
+@router.get("/memory/stats")
+async def memory_stats() -> dict[str, Any]:
+    return company.memory.stats()
+
+
+@router.get("/memory")
+async def memory_entries(
+    query: str | None = None,
+    kind: str | None = None,
+    employee_id: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    if query and query.strip():
+        return await company.memory.search(
+            query, limit=limit, kind=kind, employee_id=employee_id
+        )
+    return {
+        "entries": company.memory.list_entries(
+            limit=limit, kind=kind, employee_id=employee_id
+        ),
+        "embedding_used": False,
+        "model": company.memory.stats().get("embedding_model", ""),
+        "query": "",
+    }
+
+
+@router.post("/memory", status_code=201)
+async def create_memory(body: MemoryCreate) -> dict[str, Any]:
+    try:
+        entry = await company.memory.capture(
+            kind=body.kind,
+            title=body.title,
+            content=body.content,
+            employee_id=body.employee_id,
+            task_id=body.task_id,
+            source_type="manual",
+            tags=body.tags,
+            importance=body.importance,
+            embed=body.embed,
+        )
+    except MemoryError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await company.publish(
+        event(
+            "memory.captured",
+            employee_id=body.employee_id,
+            task_id=body.task_id,
+            message=f"حُفظت ذكرى طويلة المدى: {body.title[:120]}",
+            data={"entry_id": entry["id"], "kind": entry["kind"]},
+        )
+    )
+    return entry
+
+
+@router.delete("/memory/{entry_id}")
+async def delete_memory(entry_id: str) -> dict[str, Any]:
+    if not company.memory.delete(entry_id):
+        raise HTTPException(404, "الذكرى غير موجودة")
+    return {"ok": True, "entry_id": entry_id}
 
 
 # ------------------------------------------------------------------------- activity

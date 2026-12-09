@@ -68,6 +68,15 @@ _DIST = FRONTEND_DIR / "dist"
 if _DIST.exists():
     if (_DIST / "assets").exists():
         app.mount("/assets", StaticFiles(directory=_DIST / "assets"), name="built-assets")
+    # The built page requests these at absolute root paths (3D models,
+    # animations, fonts, licenses), so they must be mounted at the root too.
+    for _folder in ("animations", "characters", "fonts", "licenses", "office"):
+        if (_DIST / _folder).exists():
+            app.mount(
+                f"/{_folder}",
+                StaticFiles(directory=_DIST / _folder),
+                name=f"built-{_folder}",
+            )
     app.mount("/app", StaticFiles(directory=_DIST, html=True), name="frontend")
 
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -74,6 +76,50 @@ class TaskUpdate(BaseModel):
 class TaskReassign(BaseModel):
     assignee: str = Field(min_length=1, max_length=40)
     note: str = ""
+
+
+class TaskDependencyCreate(BaseModel):
+    depends_on_task_id: str = Field(min_length=1, max_length=40)
+
+
+class TaskScheduleUpdate(BaseModel):
+    scheduled_at: datetime | None = None
+
+
+class WorkflowStepInput(BaseModel):
+    key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,60}$")
+    title: str = Field(min_length=2, max_length=240)
+    role: str = Field(min_length=1, max_length=120)
+    description: str = ""
+    acceptance: str = ""
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class WorkflowCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=240)
+    description: str = ""
+    template_key: str = Field(default="custom", max_length=80)
+    steps: list[WorkflowStepInput] = Field(default_factory=list)
+
+
+class WorkflowRunCreate(BaseModel):
+    context: str = Field(default="", max_length=4000)
+    triggered_by: str = Field(default="ceo", max_length=40)
+
+
+class WorkflowCancel(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+class MemoryCreate(BaseModel):
+    kind: str = Field(default="note", pattern=r"^[a-z_]{2,40}$")
+    title: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1, max_length=20000)
+    employee_id: str | None = Field(default=None, max_length=40)
+    task_id: str | None = Field(default=None, max_length=40)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    embed: bool = True
 
 
 class EmployeeUpdate(BaseModel):

@@ -803,6 +803,79 @@ button {
   white-space: nowrap;
 }
 
+button.activity-row {
+  width: 100%;
+  background: none;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  font-family: inherit;
+  text-align: initial;
+  cursor: pointer;
+}
+
+button.activity-row:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.activity-pages {
+  display: flex;
+  align-items: center;
+  gap: calc(4 * var(--s));
+  margin-inline-end: auto;
+}
+
+.activity-page {
+  min-width: calc(20 * var(--s));
+  height: calc(20 * var(--s));
+  padding: 0 calc(5 * var(--s));
+  border-radius: calc(6 * var(--s));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cfe0d8;
+  font-family: "Poppins", "Tajawal", sans-serif;
+  font-size: calc(11.5 * var(--s));
+  line-height: 1;
+  cursor: pointer;
+}
+
+.activity-page.active {
+  background: rgba(46, 234, 134, 0.18);
+  border-color: rgba(46, 234, 134, 0.55);
+  color: #eafff3;
+}
+
+.activity-page:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.activity-page-gap {
+  color: #9fb3aa;
+  font-size: calc(11.5 * var(--s));
+  padding: 0 calc(1 * var(--s));
+}
+
+.activity-detail-message {
+  font-size: 16px;
+  line-height: 1.7;
+  margin-bottom: 14px;
+}
+
+.activity-detail-json {
+  direction: ltr;
+  text-align: left;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* ------------------------------------------------------------ models panel */
 .models-panel {
   right: calc(18 * var(--s));

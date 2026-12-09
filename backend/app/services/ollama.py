@@ -112,7 +112,7 @@ class OllamaClient:
             "options": {
                 "temperature": temperature,
                 "num_ctx": num_ctx,
-                "num_predict": 1200,
+                "num_predict": 2048,
             },
         }
         if json_mode:
@@ -126,6 +126,40 @@ class OllamaClient:
 
     async def show(self, model: str) -> dict[str, Any]:
         return await self._request("POST", "/api/show", json={"model": model})
+
+    async def embedding_models(self) -> list[str]:
+        """Names of locally installed embedding-capable models."""
+        tags = await self._request("GET", "/api/tags")
+        found: list[str] = []
+        for item in tags.get("models", []):
+            name = str(item.get("name") or item.get("model") or "")
+            details = item.get("details") or {}
+            family = str(details.get("family", "")).lower()
+            if "embed" in name.lower() or "bert" in family:
+                found.append(name)
+        return found
+
+    async def embed(self, *, model: str, texts: list[str]) -> list[list[float]]:
+        """Local embeddings via /api/embed with a legacy /api/embeddings fallback."""
+        if not texts:
+            return []
+        try:
+            data = await self._request(
+                "POST", "/api/embed", json={"model": model, "input": texts}
+            )
+            embeddings = data.get("embeddings")
+            if isinstance(embeddings, list) and len(embeddings) == len(texts):
+                return [[float(value) for value in vector] for vector in embeddings]
+        except OllamaError:
+            pass
+        results: list[list[float]] = []
+        for text in texts:
+            data = await self._request(
+                "POST", "/api/embeddings", json={"model": model, "prompt": text}
+            )
+            vector = data.get("embedding") or []
+            results.append([float(value) for value in vector])
+        return results
 
 
 ollama = OllamaClient()

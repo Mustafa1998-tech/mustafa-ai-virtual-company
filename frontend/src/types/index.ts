@@ -59,7 +59,17 @@ export interface Task {
   title: string;
   description: string;
   acceptance: string;
-  status: "queued" | "running" | "completed" | "failed" | "awaiting_approval" | "cancelled" | string;
+  status:
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "awaiting_approval"
+    | "cancelled"
+    | "blocked"
+    | "scheduled"
+    | "dependency_failed"
+    | string;
   priority: number;
   assigned_to: string | null;
   created_by: string;
@@ -68,9 +78,120 @@ export interface Task {
   result: string;
   error: string;
   steps: number;
+  scheduled_at?: string | null;
+  workflow_run_id?: string | null;
+  workflow_step_key?: string | null;
   created_at: string | null;
   started_at: string | null;
   completed_at: string | null;
+}
+
+export interface TaskDependencySummary {
+  id: string;
+  title: string;
+  status: string;
+  assigned_to: string | null;
+  scheduled_at: string | null;
+}
+
+export interface WorkflowStepInput {
+  key: string;
+  title: string;
+  role: string;
+  description?: string;
+  acceptance?: string;
+  depends_on?: string[];
+}
+
+export interface Workflow {
+  id: string;
+  name: string;
+  description: string;
+  template_key: string;
+  status: string;
+  created_by: string;
+  steps: WorkflowStepInput[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface WorkflowTemplate {
+  key: string;
+  name: string;
+  description: string;
+  steps: WorkflowStepInput[];
+}
+
+export interface WorkflowStepRun {
+  id: string;
+  step_key: string;
+  title: string;
+  employee_id: string | null;
+  employee_name: string;
+  task_id: string | null;
+  task_title: string;
+  task_status: string;
+  status: string;
+  depends_on: string[];
+  result: string;
+  error: string;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface WorkflowRun {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  template_key: string;
+  status: string;
+  triggered_by: string;
+  context: string;
+  error: string;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string | null;
+  steps?: WorkflowStepRun[];
+}
+
+export interface MemoryEntry {
+  id: string;
+  kind: string;
+  title: string;
+  content: string;
+  employee_id: string | null;
+  task_id: string | null;
+  source_type: string;
+  source_id: string;
+  tags: string[];
+  importance: number;
+  embedding_model: string;
+  has_embedding: boolean;
+  created_at: string | null;
+  score?: number;
+}
+
+export interface MemorySearchResult {
+  entries: MemoryEntry[];
+  embedding_used: boolean;
+  model: string;
+  query: string;
+}
+
+export interface MemoryStats {
+  total: number;
+  embedded: number;
+  lexical_only: number;
+  by_kind?: Record<string, number>;
+  embedding_model?: string;
+  latest_at?: string | null;
+}
+
+export interface PlanningGraph {
+  tasks: Task[];
+  dependencies: Array<{ task_id: string; depends_on_task_id: string }>;
+  waiting: Task[];
+  scheduled: Task[];
 }
 
 export interface PendingAction {
@@ -242,6 +363,8 @@ export interface Snapshot {
   meetings: Meeting[];
   conversations?: Conversation[];
   presentations?: Presentation[];
+  workflow_runs?: WorkflowRun[];
+  memory?: MemoryStats;
   settings?: CompanySettings;
   stats: Stats;
   system: SystemInfo;

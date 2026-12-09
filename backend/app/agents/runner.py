@@ -355,6 +355,20 @@ class AgentRunner:
         with SessionLocal() as db:
             profile = build_profile(db, employee)
         max_steps = int(self.company.setting("max_steps", AGENT_MAX_STEPS))
+        # Retrieve real long-term memory (tasks/meetings) for this step.
+        try:
+            memory_block = await self.company.memory.recall_for_prompt(
+                f"{task.title}\n{task.description}",
+                employee_id=employee.id,
+                limit=4,
+            )
+            if memory_block:
+                context_block = (
+                    f"{context_block}\n\nذاكرة طويلة المدى (مهام واجتماعات حقيقية سابقة):\n"
+                    f"{memory_block}"
+                )
+        except Exception:  # retrieval must never block execution
+            logger.debug("memory recall skipped", exc_info=True)
         system = build_system_prompt(
             employee,
             allowed=profile.allowed,
@@ -1146,6 +1160,9 @@ class AgentRunner:
                     data={"note": note},
                 )
             )
+            await self.company.on_task_failed(approval_task_id)
+            if parent:
+                await self.company.on_task_failed(parent.id)
             return {"ok": True, "approved": False, "executed": False}
 
         tool = normalize_tool_name(str(pending.get("tool") or ""))
@@ -1244,6 +1261,7 @@ class AgentRunner:
                 message="أُلغيت المهمة",
             )
         )
+        await self.company.on_task_cancelled(task_id)
         return True
 
     # ------------------------------------------------------------------ terminal
@@ -1356,6 +1374,14 @@ class AgentRunner:
             detail_parts.append("المخرجات: " + "، ".join(str(item) for item in deliverables[:6]))
         if verification:
             detail_parts.append("التحقق: " + verification)
+        await self.company.remember_task(
+            task=task,
+            employee=employee,
+            summary=summary,
+            detail="\n".join(detail_parts),
+            outcome="completed",
+        )
+        await self.company.on_task_completed(task.id)
         await self.company.maybe_ambient_for_task(task, outcome="completed")
         await self._post_reply(
             task, employee, ok=True, summary=summary, detail="\n".join(detail_parts)
@@ -1393,6 +1419,14 @@ class AgentRunner:
                     summary=f"لم تُكتمل المهمة: {task.title}",
                     detail=f"السبب: {error[:1500]}",
                 )
+        await self.company.remember_task(
+            task=task,
+            employee=emp,
+            summary=f"لم تُكتمل المهمة: {error[:600]}",
+            detail="",
+            outcome="failed",
+        )
+        await self.company.on_task_failed(task.id)
 
     async def _schedule_animation_reset(self, employee_id: str, expected: str, delay: float) -> None:
         async def reset() -> None:

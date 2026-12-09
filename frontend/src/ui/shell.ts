@@ -15,10 +15,28 @@ import type {
   Skill,
   Snapshot,
   Task,
+  MemoryEntry,
+  MemorySearchResult,
+  MemoryStats,
+  PlanningGraph,
+  Workflow,
+  WorkflowRun,
+  WorkflowTemplate,
 } from "../types";
 import { icons } from "../components/icons";
 
-type PageTab = "office" | "employees" | "dashboard" | "reports" | "meetings" | "showcase" | "audit" | "settings";
+type PageTab =
+  | "office"
+  | "employees"
+  | "dashboard"
+  | "planning"
+  | "workflows"
+  | "memory"
+  | "reports"
+  | "meetings"
+  | "showcase"
+  | "audit"
+  | "settings";
 
 interface TaskDetail extends Task {
   pending_action?: { tool?: string; args?: Record<string, unknown> };
@@ -64,6 +82,9 @@ const SILENT_EVENT_TYPES = new Set([
 const NAV_ITEMS: Array<{ tab: PageTab; label: string; icon: string }> = [
   { tab: "office", label: "المكتب الافتراضي", icon: icons.navHome },
   { tab: "dashboard", label: "لوحة التحكم", icon: icons.navGrid },
+  { tab: "planning", label: "التخطيط والجدولة", icon: icons.clock },
+  { tab: "workflows", label: "سير العمل", icon: icons.task },
+  { tab: "memory", label: "الذاكرة طويلة المدى", icon: icons.cube },
   { tab: "employees", label: "الموظفون", icon: icons.users },
   { tab: "meetings", label: "الاجتماعات", icon: icons.message },
   { tab: "showcase", label: "شاشة العرض", icon: icons.play },
@@ -207,6 +228,11 @@ export class UiShell {
   private lastToastAt = 0;
   private drawerDraft = "";
   private drawerRefreshTimer: number | null = null;
+  private activities: Activity[] = [];
+  private activityPage = 1;
+  private readonly activityPageSize = 4;
+  private activityDetailId: string | null = null;
+  private liveActivitySeq = 0;
 
   constructor(root: HTMLElement, overlay: HTMLElement, private readonly callbacks: ShellCallbacks) {
     this.root = root;
@@ -283,7 +309,7 @@ export class UiShell {
       </aside>
 
       <aside class="glass-panel activity-panel">
-        <div class="panel-head"><h2>النشاط المباشر</h2><span class="panel-icon">${icons.wave}</span></div>
+        <div class="panel-head"><div class="activity-pages" data-activity-pages></div><h2>النشاط المباشر</h2><span class="panel-icon">${icons.wave}</span></div>
         <div class="activity-list" data-activity-list></div>
       </aside>
 
@@ -344,6 +370,15 @@ export class UiShell {
       } else if (action === "task-open") {
         const id = target.dataset.id;
         if (id) void this.openTask(id);
+      } else if (action === "activity-open") {
+        const id = target.dataset.id;
+        if (id) this.openActivityDetail(id);
+      } else if (action === "activity-page") {
+        const page = Number(target.dataset.page ?? 1);
+        if (Number.isFinite(page) && page > 0) {
+          this.activityPage = page;
+          this.renderActivityList();
+        }
       } else if (action === "stat-open") {
         this.openStatDetails(target.dataset.statKey ?? "total");
       }
@@ -444,6 +479,25 @@ export class UiShell {
       } else if (action === "backup-download") {
         const name = target.dataset.name;
         if (name) window.location.assign(api.backupUrl(name));
+      } else if (action === "planning-remove-dependency") {
+        const taskId = target.dataset.task;
+        const depId = target.dataset.dep;
+        if (taskId && depId) void this.removeTaskDependency(taskId, depId);
+      } else if (action === "workflow-start-template") {
+        const key = target.dataset.key;
+        if (key) void this.startTemplateWorkflow(key);
+      } else if (action === "workflow-start") {
+        const id = target.dataset.id;
+        if (id) void this.startWorkflow(id);
+      } else if (action === "workflow-run-open") {
+        const id = target.dataset.id;
+        if (id) void this.openWorkflowRun(id);
+      } else if (action === "workflow-cancel") {
+        const id = target.dataset.id;
+        if (id) void this.cancelWorkflowRun(id);
+      } else if (action === "memory-delete") {
+        const id = target.dataset.id;
+        if (id) void this.deleteMemoryEntry(id);
       }
     });
 
@@ -476,6 +530,18 @@ export class UiShell {
       } else if (form.id === "skill-create-form") {
         event.preventDefault();
         void this.createSkill(form);
+      } else if (form.id === "planning-schedule-form") {
+        event.preventDefault();
+        void this.submitTaskSchedule(form);
+      } else if (form.id === "planning-dependency-form") {
+        event.preventDefault();
+        void this.submitTaskDependency(form);
+      } else if (form.id === "memory-search-form") {
+        event.preventDefault();
+        void this.openMemory(form.querySelector<HTMLInputElement>('[name="query"]')?.value ?? "");
+      } else if (form.id === "memory-add-form") {
+        event.preventDefault();
+        void this.submitMemory(form);
       }
     });
 
@@ -599,22 +665,139 @@ export class UiShell {
   }
 
   private renderActivity(activities: Activity[]): void {
+    this.activities = activities.slice(0, 80);
+    if (
+      this.activityDetailId &&
+      !this.activities.some((item) => item.id === this.activityDetailId)
+    ) {
+      this.activityDetailId = null;
+    }
+    this.renderActivityList();
+    // Keep an open details dialog truthful while the snapshot refreshes.
+    if (
+      this.activityDetailId &&
+      this.modal?.querySelector('[data-page="activity-detail"]')
+    ) {
+      this.openActivityDetail(this.activityDetailId);
+    }
+  }
+
+  private renderActivityList(): void {
     const list = this.root.querySelector<HTMLElement>("[data-activity-list]");
+    const pages = this.root.querySelector<HTMLElement>("[data-activity-pages]");
     if (!list) return;
-    const rows = activities.slice(0, 4);
-    if (rows.length === 0) {
+    if (this.activities.length === 0) {
       list.innerHTML = `<div class="empty-line">سيظهر النشاط الحقيقي للموظفين هنا مباشرة.</div>`;
+      if (pages) pages.innerHTML = "";
       return;
     }
+    const pageCount = Math.max(1, Math.ceil(this.activities.length / this.activityPageSize));
+    this.activityPage = Math.min(Math.max(1, this.activityPage), pageCount);
+    const start = (this.activityPage - 1) * this.activityPageSize;
+    const rows = this.activities.slice(start, start + this.activityPageSize);
     list.innerHTML = rows
       .map(
         (activity) => `
-        <div class="activity-row">
+        <button class="activity-row" data-action="activity-open" data-id="${esc(activity.id)}" title="${esc(activity.message)}">
           <span class="activity-time">${formatTime(activity.created_at)}</span>
-          <span class="activity-text" title="${esc(activity.message)}">${esc(activity.message)}</span>
-        </div>`,
+          <span class="activity-text">${esc(activity.message)}</span>
+        </button>`,
       )
       .join("");
+    if (!pages) return;
+    const windowSize = 5;
+    const firstPage = Math.max(
+      1,
+      Math.min(this.activityPage - 2, pageCount - windowSize + 1),
+    );
+    const lastPage = Math.min(pageCount, firstPage + windowSize - 1);
+    const pageButtons = Array.from(
+      { length: lastPage - firstPage + 1 },
+      (_, index) => firstPage + index,
+    )
+      .map(
+        (page) =>
+          `<button class="activity-page ${page === this.activityPage ? "active" : ""}" data-action="activity-page" data-page="${page}">${page}</button>`,
+      )
+      .join("");
+    pages.innerHTML = `
+      <button class="activity-page" data-action="activity-page" data-page="${Math.max(1, this.activityPage - 1)}" ${this.activityPage === 1 ? "disabled" : ""} aria-label="السابق">‹</button>
+      ${firstPage > 1 ? `<span class="activity-page-gap">…</span>` : ""}
+      ${pageButtons}
+      ${lastPage < pageCount ? `<span class="activity-page-gap">…</span>` : ""}
+      <button class="activity-page" data-action="activity-page" data-page="${Math.min(pageCount, this.activityPage + 1)}" ${this.activityPage === pageCount ? "disabled" : ""} aria-label="التالي">›</button>`;
+  }
+
+  private openActivityDetail(id: string): void {
+    const activity = this.activities.find((item) => item.id === id);
+    if (!activity) return;
+    this.activityDetailId = id;
+    const employee = activity.employee_id ? this.employeeName(activity.employee_id) : "—";
+    const task =
+      activity.task_id && this.state
+        ? this.state.tasks.find((item) => item.id === activity.task_id)
+        : null;
+    const data =
+      activity.data && Object.keys(activity.data).length > 0
+        ? JSON.stringify(activity.data, null, 2)
+        : "";
+    this.openModal(`
+      <section class="dialog wide" data-page="activity-detail">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">تفاصيل النشاط المباشر</h2>
+            <div class="dialog-sub">${esc(activity.type)} · ${formatDateTime(activity.created_at)}</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal" aria-label="إغلاق">${icons.close}</button>
+        </div>
+        <div class="dialog-body">
+          <div class="activity-detail-message">${esc(activity.message)}</div>
+          <div class="detail-kv"><span>الموظف</span><strong>${esc(employee)}</strong></div>
+          <div class="detail-kv"><span>المهمة</span><strong>${task ? esc(task.title) : esc(activity.task_id || "—")}</strong></div>
+          ${task ? `<div class="detail-kv"><span>حالة المهمة الآن</span><strong>${taskPill(task.status)}</strong></div>` : ""}
+          <div class="detail-kv"><span>نوع الحدث</span><strong>${esc(activity.type)}</strong></div>
+          ${
+            data
+              ? `<h3 class="section-title" style="margin-top:16px">بيانات الحدث</h3>
+                 <pre class="activity-detail-json">${esc(data)}</pre>`
+              : ""
+          }
+        </div>
+        <div class="dialog-foot">
+          ${activity.task_id ? `<button class="btn btn-ghost" data-action="task-open" data-id="${esc(activity.task_id)}">فتح المهمة</button>` : ""}
+          <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
+        </div>
+      </section>`);
+  }
+
+  private pushLiveActivity(liveEvent: LiveEvent): void {
+    if (SILENT_EVENT_TYPES.has(liveEvent.type)) return;
+    const activity: Activity = {
+      id: `live_${Date.now()}_${++this.liveActivitySeq}`,
+      type: liveEvent.type,
+      employee_id: liveEvent.employee_id ?? null,
+      task_id: liveEvent.task_id ?? null,
+      message: liveEvent.message ?? liveEvent.type,
+      data: (liveEvent.data ?? {}) as Record<string, unknown>,
+      created_at: liveEvent.timestamp ?? new Date().toISOString(),
+    };
+    this.activities = [activity, ...this.activities].slice(0, 80);
+    this.activityPage = 1;
+    this.renderActivityList();
+    if (
+      this.activityDetailId &&
+      this.modal?.querySelector('[data-page="activity-detail"]')
+    ) {
+      const current = this.activities.find((item) => item.id === this.activityDetailId);
+      if (
+        current &&
+        (current.task_id === activity.task_id ||
+          current.employee_id === activity.employee_id ||
+          current.type === activity.type)
+      ) {
+        this.openActivityDetail(this.activityDetailId);
+      }
+    }
   }
 
   private renderModels(models: OllamaModel[], connected: boolean): void {
@@ -663,6 +846,9 @@ export class UiShell {
     if (!this.state) return;
     if (tab === "employees") void this.openEmployees();
     else if (tab === "dashboard") this.openDashboard();
+    else if (tab === "planning") void this.openPlanning();
+    else if (tab === "workflows") void this.openWorkflows();
+    else if (tab === "memory") void this.openMemory();
     else if (tab === "reports") void this.openReports();
     else if (tab === "meetings") void this.openMeetings();
     else if (tab === "showcase") void this.openShowcase();
@@ -1004,6 +1190,462 @@ export class UiShell {
         </div>
       </section>`,
     );
+  }
+
+  private async openPlanning(): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">التخطيط والاعتماديات والجدولة</h2>
+            <div class="dialog-sub">جارٍ تحميل شبكة المهام الحقيقية من قاعدة البيانات المحلية…</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+        </div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const graph: PlanningGraph = await api.planningGraph(300);
+      if (!this.modal) return;
+      const titleById = new Map(graph.tasks.map((task) => [task.id, task.title]));
+      const openTasks = graph.tasks.filter(
+        (task) => !["completed", "cancelled", "failed"].includes(task.status),
+      );
+      const taskOptions = openTasks
+        .map(
+          (task) =>
+            `<option value="${esc(task.id)}">${esc(task.title)} · ${esc(task.status)}</option>`,
+        )
+        .join("");
+      const waitingRows = graph.waiting.length
+        ? graph.waiting
+            .map(
+              (task) => `
+          <tr data-action="task-open" data-id="${esc(task.id)}" style="cursor:pointer">
+            <td>${esc(task.title)}</td>
+            <td>${esc(this.employeeName(task.assigned_to))}</td>
+            <td>${taskPill(task.status)}</td>
+            <td>${task.scheduled_at ? formatDateTime(task.scheduled_at) : "—"}</td>
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-line">لا توجد مهام معطلة أو مجدولة حالياً.</td></tr>`;
+      const dependencyRows = graph.dependencies.length
+        ? graph.dependencies
+            .slice(0, 80)
+            .map(
+              (edge) => `
+          <tr>
+            <td>${esc(titleById.get(edge.task_id) ?? edge.task_id)}</td>
+            <td>${esc(titleById.get(edge.depends_on_task_id) ?? edge.depends_on_task_id)}</td>
+            <td><button class="btn btn-ghost" data-action="planning-remove-dependency" data-task="${esc(edge.task_id)}" data-dep="${esc(edge.depends_on_task_id)}">إزالة</button></td>
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="3" class="empty-line">لا توجد اعتماديات مسجلة بعد.</td></tr>`;
+      this.modal.innerHTML = `
+        <section class="dialog wide">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">التخطيط والاعتماديات والجدولة</h2>
+              <div class="dialog-sub">${graph.tasks.length} مهمة · ${graph.dependencies.length} اعتمادية · ${graph.waiting.length} مهمة بانتظار شرط حقيقي</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <h3 class="section-title">ربط اعتمادية بين مهمتين</h3>
+            <form id="planning-dependency-form" class="filter-bar">
+              <label class="filter-field"><span>المهمة التابعة</span><select name="task_id">${taskOptions || `<option value="">لا توجد مهام مفتوحة</option>`}</select></label>
+              <label class="filter-field"><span>تعتمد على</span><select name="depends_on_task_id">${taskOptions || `<option value="">لا توجد مهام مفتوحة</option>`}</select></label>
+              <button class="btn btn-primary" type="submit">${icons.plus}<span>إضافة اعتمادية</span></button>
+            </form>
+            <h3 class="section-title" style="margin-top:18px">جدولة مهمة</h3>
+            <form id="planning-schedule-form" class="filter-bar">
+              <label class="filter-field"><span>المهمة</span><select name="task_id">${taskOptions || `<option value="">لا توجد مهام مفتوحة</option>`}</select></label>
+              <label class="filter-field"><span>موعد التنفيذ (اختياري للإزالة)</span><input type="datetime-local" name="scheduled_at" /></label>
+              <button class="btn btn-primary" type="submit">${icons.clock}<span>تطبيق الجدولة</span></button>
+            </form>
+            <h3 class="section-title" style="margin-top:22px">مهام معطلة أو مجدولة</h3>
+            <table class="table">
+              <thead><tr><th>المهمة</th><th>الموظف</th><th>الحالة</th><th>الموعد</th></tr></thead>
+              <tbody>${waitingRows}</tbody>
+            </table>
+            <h3 class="section-title" style="margin-top:22px">شبكة الاعتماديات</h3>
+            <table class="table">
+              <thead><tr><th>المهمة</th><th>تعتمد على</th><th></th></tr></thead>
+              <tbody>${dependencyRows}</tbody>
+            </table>
+          </div>
+          <div class="dialog-foot"><button class="btn btn-ghost" data-action="close-modal">إغلاق</button></div>
+        </section>`;
+    } catch (error) {
+      if (!this.modal) return;
+      this.modal.innerHTML = `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">التخطيط والجدولة</h2></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="empty-line">${esc(error instanceof Error ? error.message : "تعذر تحميل التخطيط")}</div></div></section>`;
+    }
+  }
+
+  private async submitTaskSchedule(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const taskId = String(data.get("task_id") ?? "");
+    const raw = String(data.get("scheduled_at") ?? "");
+    if (!taskId) return;
+    try {
+      const iso = raw ? new Date(raw).toISOString() : null;
+      const result = await api.scheduleTask(taskId, iso);
+      this.toast(`حالة المهمة الآن: ${result.status}`, "success");
+      await this.callbacks.onChanged();
+      await this.openPlanning();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر جدولة المهمة", "error");
+    }
+  }
+
+  private async submitTaskDependency(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const taskId = String(data.get("task_id") ?? "");
+    const dependencyId = String(data.get("depends_on_task_id") ?? "");
+    if (!taskId || !dependencyId) return;
+    try {
+      await api.addTaskDependency(taskId, dependencyId);
+      this.toast("أُضيفت الاعتمادية الحقيقية", "success");
+      await this.callbacks.onChanged();
+      await this.openPlanning();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إضافة الاعتمادية", "error");
+    }
+  }
+
+  private async removeTaskDependency(taskId: string, dependencyId: string): Promise<void> {
+    try {
+      await api.removeTaskDependency(taskId, dependencyId);
+      this.toast("أُزيلت الاعتمادية", "success");
+      await this.callbacks.onChanged();
+      await this.openPlanning();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إزالة الاعتمادية", "error");
+    }
+  }
+
+  private async openWorkflows(): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">سير العمل</h2>
+            <div class="dialog-sub">جارٍ تحميل القوالب والتشغيلات من قاعدة البيانات المحلية…</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+        </div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const [templates, workflows, runs] = await Promise.all([
+        api.workflowTemplates(),
+        api.workflows(),
+        api.workflowRuns({ limit: 30 }),
+      ]);
+      if (!this.modal) return;
+      const statusLabel: Record<string, string> = {
+        pending: "بالانتظار",
+        running: "قيد التشغيل",
+        completed: "مكتمل",
+        failed: "فاشل",
+        cancelled: "ملغى",
+      };
+      const templateCards = templates
+        .map(
+          (template: WorkflowTemplate) => `
+          <div class="metric-card">
+            <div class="metric-label">${esc(template.name)}</div>
+            <div class="metric-value">${template.steps.length} خطوات</div>
+            <div class="muted">${esc(template.description)}</div>
+            <button class="btn btn-primary" data-action="workflow-start-template" data-key="${esc(template.key)}">${icons.play}<span>تشغيل</span></button>
+          </div>`,
+        )
+        .join("");
+      const workflowRows = workflows.length
+        ? workflows
+            .map(
+              (workflow: Workflow) => `
+          <tr>
+            <td>${esc(workflow.name)}</td>
+            <td>${esc(workflow.template_key)}</td>
+            <td>${workflow.steps.length}</td>
+            <td><button class="btn btn-ghost" data-action="workflow-start" data-id="${esc(workflow.id)}">تشغيل</button></td>
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-line">لا توجد تعريفات سير عمل بعد. شغّل قالباً لإنشائه تلقائياً.</td></tr>`;
+      const runRows = runs.length
+        ? runs
+            .map(
+              (run: WorkflowRun) => `
+          <tr>
+            <td>${esc(run.workflow_name)}</td>
+            <td><span class="pill ${run.status === "completed" ? "green" : run.status === "failed" ? "red" : "blue"}">${esc(statusLabel[run.status] ?? run.status)}</span></td>
+            <td>${formatDateTime(run.created_at)}</td>
+            <td>
+              <button class="btn btn-ghost" data-action="workflow-run-open" data-id="${esc(run.id)}">تفاصيل</button>
+              ${run.status === "running" || run.status === "pending" ? `<button class="btn btn-ghost" data-action="workflow-cancel" data-id="${esc(run.id)}">إلغاء</button>` : ""}
+            </td>
+          </tr>`,
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-line">لا توجد تشغيلات بعد.</td></tr>`;
+      this.modal.innerHTML = `
+        <section class="dialog wide">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">سير العمل</h2>
+              <div class="dialog-sub">${templates.length} قالب · ${workflows.length} تعريف · ${runs.length} تشغيل مسجل</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <h3 class="section-title">القوالب الجاهزة</h3>
+            <div class="page-grid">${templateCards}</div>
+            <h3 class="section-title" style="margin-top:22px">تعريفات سير العمل</h3>
+            <table class="table">
+              <thead><tr><th>الاسم</th><th>القالب</th><th>الخطوات</th><th></th></tr></thead>
+              <tbody>${workflowRows}</tbody>
+            </table>
+            <h3 class="section-title" style="margin-top:22px">أحدث التشغيلات</h3>
+            <table class="table">
+              <thead><tr><th>سير العمل</th><th>الحالة</th><th>أُنشئ</th><th></th></tr></thead>
+              <tbody>${runRows}</tbody>
+            </table>
+          </div>
+          <div class="dialog-foot"><button class="btn btn-ghost" data-action="close-modal">إغلاق</button></div>
+        </section>`;
+    } catch (error) {
+      if (!this.modal) return;
+      this.modal.innerHTML = `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">سير العمل</h2></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="empty-line">${esc(error instanceof Error ? error.message : "تعذر تحميل سير العمل")}</div></div></section>`;
+    }
+  }
+
+  private async startTemplateWorkflow(key: string): Promise<void> {
+    try {
+      const run = await api.startTemplateRun(key, { context: `تشغيل من لوحة سير العمل: ${key}` });
+      this.toast("بدأ سير العمل بمهام حقيقية", "success");
+      await this.callbacks.onChanged();
+      await this.openWorkflowRun(run.id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر بدء سير العمل", "error");
+    }
+  }
+
+  private async startWorkflow(id: string): Promise<void> {
+    try {
+      const run = await api.startWorkflowRun(id, { context: "تشغيل يدوي من المدير التنفيذي" });
+      this.toast("بدأ سير العمل", "success");
+      await this.callbacks.onChanged();
+      await this.openWorkflowRun(run.id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر بدء سير العمل", "error");
+    }
+  }
+
+  private async openWorkflowRun(id: string): Promise<void> {
+    try {
+      const run = await api.workflowRun(id);
+      const statusLabel: Record<string, string> = {
+        pending: "بالانتظار",
+        running: "قيد التشغيل",
+        completed: "مكتمل",
+        failed: "فاشل",
+        cancelled: "ملغى",
+        skipped: "تم تخطيها",
+      };
+      const steps = (run.steps ?? [])
+        .map(
+          (step) => `
+        <tr>
+          <td>${esc(step.title)}<div class="muted">${esc(step.step_key)}${step.depends_on.length ? ` · يعتمد على: ${esc(step.depends_on.join(", "))}` : ""}</div></td>
+          <td>${esc(step.employee_name || step.employee_id || "—")}</td>
+          <td>${esc(step.task_title || "—")}</td>
+          <td>${taskPill(step.task_status || "queued")}</td>
+          <td><span class="pill ${step.status === "completed" ? "green" : step.status === "failed" ? "red" : "blue"}">${esc(statusLabel[step.status] ?? step.status)}</span></td>
+          <td>${step.error ? esc(step.error.slice(0, 160)) : "—"}</td>
+        </tr>`,
+        )
+        .join("");
+      this.openModal(
+        `<section class="dialog wide">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">تشغيل: ${esc(run.workflow_name)}</h2>
+              <div class="dialog-sub">${esc(statusLabel[run.status] ?? run.status)} · ${formatDateTime(run.created_at)}</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            ${run.context ? `<div class="muted">${esc(run.context)}</div>` : ""}
+            ${run.error ? `<div class="empty-line">${esc(run.error)}</div>` : ""}
+            <table class="table">
+              <thead><tr><th>الخطوة</th><th>الموظف</th><th>المهمة</th><th>حالة المهمة</th><th>حالة الخطوة</th><th>ملاحظات</th></tr></thead>
+              <tbody>${steps || `<tr><td colspan="6" class="empty-line">لا توجد خطوات مسجلة.</td></tr>`}</tbody>
+            </table>
+          </div>
+          <div class="dialog-foot">
+            ${run.status === "running" || run.status === "pending" ? `<button class="btn btn-ghost" data-action="workflow-cancel" data-id="${esc(run.id)}">إلغاء التشغيل</button>` : ""}
+            <button class="btn btn-ghost" data-action="close-modal">إغلاق</button>
+          </div>
+        </section>`,
+      );
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر تحميل التشغيل", "error");
+    }
+  }
+
+  private async cancelWorkflowRun(id: string): Promise<void> {
+    const confirmed = await this.confirmAction(
+      "إلغاء تشغيل سير العمل",
+      "سيتم إلغاء المهام التي لم تبدأ والمهام قيد الانتظار ضمن هذا التشغيل. المهام المكتملة تبقى محفوظة كأدلة.",
+      "إلغاء التشغيل",
+      "danger",
+    );
+    if (!confirmed) return;
+    try {
+      await api.cancelWorkflowRun(id, "إلغاء من لوحة التحكم");
+      this.toast("أُلغي تشغيل سير العمل", "success");
+      await this.callbacks.onChanged();
+      await this.openWorkflowRun(id);
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر إلغاء التشغيل", "error");
+    }
+  }
+
+  private async openMemory(query = ""): Promise<void> {
+    this.openModal(
+      `<section class="dialog wide">
+        <div class="dialog-head">
+          <div class="dialog-head-copy">
+            <h2 class="dialog-title">الذاكرة طويلة المدى</h2>
+            <div class="dialog-sub">جارٍ تحميل الذكريات والبحث المحلي…</div>
+          </div>
+          <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+        </div>
+        <div class="dialog-body"><div class="empty-line">جارٍ التحميل…</div></div>
+      </section>`,
+    );
+    try {
+      const [stats, result] = await Promise.all([
+        api.memoryStats(),
+        api.memory({ query, limit: 40 }),
+      ]);
+      if (!this.modal) return;
+      const statsBlock: MemoryStats = stats;
+      const employeeOptions = (this.state?.employees ?? [])
+        .map((employee) => `<option value="${esc(employee.id)}">${esc(employee.name)}</option>`)
+        .join("");
+      const kindLabel: Record<string, string> = {
+        task_result: "نتيجة مهمة",
+        task_failure: "تعثر مهمة",
+        meeting: "اجتماع",
+        note: "ملاحظة",
+        decision: "قرار",
+        fact: "حقيقة",
+        preference: "تفضيل",
+      };
+      const entries = result.entries
+        .map(
+          (entry: MemoryEntry) => `
+        <div class="employee-row">
+          <div class="employee-row-main">
+            <div class="employee-row-copy">
+              <div class="employee-row-name">${esc(entry.title)} <span class="pill blue">${esc(kindLabel[entry.kind] ?? entry.kind)}</span></div>
+              <div class="employee-row-meta">${esc(entry.content.slice(0, 280))}</div>
+              <div class="employee-row-meta">${formatDateTime(entry.created_at)}${entry.employee_id ? ` · ${esc(this.employeeName(entry.employee_id))}` : ""}${entry.has_embedding ? " · تضمين محلي" : " · بحث معجمي"}${entry.score !== undefined ? ` · تطابق ${entry.score}` : ""}</div>
+            </div>
+          </div>
+          <div class="employee-row-actions">
+            <button class="btn btn-ghost" data-action="memory-delete" data-id="${esc(entry.id)}">حذف</button>
+          </div>
+        </div>`,
+        )
+        .join("");
+      this.modal.innerHTML = `
+        <section class="dialog wide">
+          <div class="dialog-head">
+            <div class="dialog-head-copy">
+              <h2 class="dialog-title">الذاكرة طويلة المدى / RAG</h2>
+              <div class="dialog-sub">${statsBlock.total} ذكرى · ${statsBlock.embedded} بتضمين محلي · ${statsBlock.lexical_only} بحث معجمي${result.embedding_used ? " · تم استخدام التضمين" : ""}</div>
+            </div>
+            <button class="icon-btn" data-action="close-modal">${icons.close}</button>
+          </div>
+          <div class="dialog-body">
+            <div class="page-grid">
+              <div class="metric-card"><div class="metric-label">إجمالي الذكريات</div><div class="metric-value">${statsBlock.total}</div></div>
+              <div class="metric-card"><div class="metric-label">بتضمين محلي</div><div class="metric-value green">${statsBlock.embedded}</div></div>
+              <div class="metric-card"><div class="metric-label">بحث معجمي</div><div class="metric-value amber">${statsBlock.lexical_only}</div></div>
+              <div class="metric-card"><div class="metric-label">النموذج</div><div class="metric-value">${esc(statsBlock.embedding_model || "غير متاح")}</div></div>
+            </div>
+            <form id="memory-search-form" class="filter-bar">
+              <label class="filter-field" style="flex:1"><span>بحث دلالي/معجمي</span><input name="query" value="${esc(query)}" placeholder="ابحث في المهام والاجتماعات والقرارات…" /></label>
+              <button class="btn btn-primary" type="submit">${icons.target}<span>بحث</span></button>
+            </form>
+            <h3 class="section-title" style="margin-top:20px">إضافة ذكرى يدوية</h3>
+            <form id="memory-add-form" class="stack-form">
+              <label class="filter-field"><span>العنوان</span><input name="title" required /></label>
+              <label class="filter-field"><span>المحتوى</span><textarea name="content" rows="3" required></textarea></label>
+              <div class="filter-bar">
+                <label class="filter-field"><span>النوع</span><select name="kind"><option value="note">ملاحظة</option><option value="decision">قرار</option><option value="fact">حقيقة</option><option value="preference">تفضيل</option></select></label>
+                <label class="filter-field"><span>الموظف (اختياري)</span><select name="employee_id"><option value="">عام</option>${employeeOptions}</select></label>
+                <label class="filter-field"><span>وسوم (فاصلة)</span><input name="tags" placeholder="architecture, decision" /></label>
+                <label class="filter-field"><span>الأهمية</span><input type="number" name="importance" min="0" max="1" step="0.05" value="0.5" /></label>
+                <label class="permission-row"><input type="checkbox" name="embed" checked /><span class="permission-copy">استخدام التضمين المحلي إن توفر</span></label>
+                <button class="btn btn-primary" type="submit">${icons.plus}<span>حفظ</span></button>
+              </div>
+            </form>
+            <h3 class="section-title" style="margin-top:22px">الذكريات (${result.entries.length})</h3>
+            <div class="employee-list">${entries || `<div class="empty-line">لا توجد ذكريات مطابقة بعد.</div>`}</div>
+          </div>
+          <div class="dialog-foot"><button class="btn btn-ghost" data-action="close-modal">إغلاق</button></div>
+        </section>`;
+    } catch (error) {
+      if (!this.modal) return;
+      this.modal.innerHTML = `<section class="dialog wide"><div class="dialog-head"><div class="dialog-head-copy"><h2 class="dialog-title">الذاكرة طويلة المدى</h2></div><button class="icon-btn" data-action="close-modal">${icons.close}</button></div><div class="dialog-body"><div class="empty-line">${esc(error instanceof Error ? error.message : "تعذر تحميل الذاكرة")}</div></div></section>`;
+    }
+  }
+
+  private async submitMemory(form: HTMLFormElement): Promise<void> {
+    const data = new FormData(form);
+    const title = String(data.get("title") ?? "").trim();
+    const content = String(data.get("content") ?? "").trim();
+    if (!title || !content) return;
+    const tags = String(data.get("tags") ?? "")
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+    try {
+      await api.addMemory({
+        kind: String(data.get("kind") ?? "note"),
+        title,
+        content,
+        employee_id: String(data.get("employee_id") ?? "") || null,
+        tags,
+        importance: Number(data.get("importance") ?? 0.5),
+        embed: data.get("embed") === "on",
+      });
+      this.toast("حُفظت الذكرى في الذاكرة المحلية", "success");
+      await this.callbacks.onChanged();
+      await this.openMemory();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حفظ الذكرى", "error");
+    }
+  }
+
+  private async deleteMemoryEntry(id: string): Promise<void> {
+    try {
+      await api.deleteMemory(id);
+      this.toast("حُذفت الذكرى", "success");
+      await this.callbacks.onChanged();
+      await this.openMemory();
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : "تعذر حذف الذكرى", "error");
+    }
   }
 
   private async openReports(filters: { start?: string; end?: string; employee_id?: string } = {}): Promise<void> {
@@ -2514,6 +3156,7 @@ export class UiShell {
 
   notifyEvent(event: LiveEvent): void {
     if (SILENT_EVENT_TYPES.has(event.type)) return;
+    this.pushLiveActivity(event);
     if (this.drawerId) {
       const data = (event.data ?? {}) as Record<string, unknown>;
       const relatesToDrawer =
@@ -2586,6 +3229,7 @@ export class UiShell {
   }
 
   closeModal(): void {
+    this.activityDetailId = null;
     if (this.confirmResolver) {
       const resolver = this.confirmResolver;
       this.confirmResolver = null;

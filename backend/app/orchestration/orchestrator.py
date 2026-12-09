@@ -66,6 +66,7 @@ class Orchestrator:
         task_ids: dict[str, str] = {"plan": root.id}
         payload_steps = [{"key": "plan", "task_id": root.id, "employee_id": steps[0].employee_id, "depends_on": []}]
         for step in steps[1:]:
+            dependency_ids = [task_ids[key] for key in step.depends_on if key in task_ids]
             task = company.create_task(
                 title=step.title,
                 description=f"المشروع: {title}\n{description}",
@@ -74,6 +75,7 @@ class Orchestrator:
                 created_by=steps[0].employee_id,
                 parent_task_id=root.id,
                 priority=2,
+                dependency_ids=dependency_ids,
                 status="blocked",
             )
             task_ids[step.key] = task.id

@@ -68,9 +68,30 @@ class Task(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     pending_action: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[int] = mapped_column(Integer, default=0)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    workflow_run_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    workflow_step_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TaskDependency(Base):
+    """Directed edge: ``task_id`` cannot run until ``depends_on_task_id`` completes."""
+
+    __tablename__ = "task_dependencies"
+    __table_args__ = (
+        UniqueConstraint("task_id", "depends_on_task_id", name="uq_task_dependency"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tasks.id", ondelete="CASCADE"), index=True
+    )
+    depends_on_task_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("tasks.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class Activity(Base):
@@ -289,3 +310,80 @@ class VoiceProfile(Base):
     style: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class Workflow(Base):
+    """Reusable workflow definition: an ordered set of steps over real employees."""
+
+    __tablename__ = "workflows"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("wf"))
+    name: Mapped[str] = mapped_column(String(240))
+    description: Mapped[str] = mapped_column(Text, default="")
+    template_key: Mapped[str] = mapped_column(String(80), default="custom", index=True)
+    definition: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of steps
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    created_by: Mapped[str] = mapped_column(String(40), default="ceo")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WorkflowRun(Base):
+    __tablename__ = "workflow_runs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("wfr"))
+    workflow_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("workflows.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    triggered_by: Mapped[str] = mapped_column(String(40), default="ceo")
+    context: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class WorkflowStepRun(Base):
+    __tablename__ = "workflow_step_runs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("wfs"))
+    run_id: Mapped[str] = mapped_column(
+        String(40), ForeignKey("workflow_runs.id", ondelete="CASCADE"), index=True
+    )
+    step_key: Mapped[str] = mapped_column(String(80))
+    title: Mapped[str] = mapped_column(String(240))
+    employee_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(40), ForeignKey("tasks.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    depends_on: Mapped[str] = mapped_column(Text, default="[]")  # JSON step keys
+    result: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MemoryEntry(Base):
+    """Long-term memory captured from real tasks, meetings and explicit notes.
+
+    Embeddings are stored locally as JSON (Ollama ``nomic-embed-text`` or a
+    native lexical fallback) so retrieval never depends on a cloud service.
+    """
+
+    __tablename__ = "memory_entries"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("mem"))
+    kind: Mapped[str] = mapped_column(String(40), default="note", index=True)
+    title: Mapped[str] = mapped_column(String(300), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    employee_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    source_type: Mapped[str] = mapped_column(String(40), default="")
+    source_id: Mapped[str] = mapped_column(String(40), default="")
+    tags: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str]
+    importance: Mapped[float] = mapped_column(Float, default=0.5)
+    embedding: Mapped[str] = mapped_column(Text, default="")  # JSON list[float]
+    embedding_model: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+

@@ -16,7 +16,15 @@ import type {
   Skill,
   Snapshot,
   Task,
+  TaskDependencySummary,
   ToolInfo,
+  Workflow,
+  WorkflowRun,
+  WorkflowTemplate,
+  MemoryEntry,
+  MemorySearchResult,
+  MemoryStats,
+  PlanningGraph,
 } from "../types";
 
 const BASE = "";
@@ -231,6 +239,79 @@ export const api = {
     request<import("../types").VoiceProfile>(`/api/audio/profiles/${encodeURIComponent(employeeId)}`, { method: "PUT", body: JSON.stringify(payload) }),
   speak: (employeeId: string, text: string) =>
     request<import("../types").SpeechResponse>("/api/audio/speak", { method: "POST", body: JSON.stringify({ employee_id: employeeId, text }) }),
+  planningGraph: (limit = 200) => request<PlanningGraph>(`/api/planning/graph${query({ limit })}`),
+  taskDependencies: (id: string) =>
+    request<{
+      task_id: string;
+      depends_on: TaskDependencySummary[];
+      dependents: TaskDependencySummary[];
+    }>(`/api/tasks/${encodeURIComponent(id)}/dependencies`),
+  addTaskDependency: (id: string, dependsOnTaskId: string) =>
+    request<{ task_id: string; depends_on_task_id: string; status: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/dependencies`,
+      { method: "POST", body: JSON.stringify({ depends_on_task_id: dependsOnTaskId }) },
+    ),
+  removeTaskDependency: (id: string, dependsOnTaskId: string) =>
+    request<{ ok: boolean }>(
+      `/api/tasks/${encodeURIComponent(id)}/dependencies/${encodeURIComponent(dependsOnTaskId)}`,
+      { method: "DELETE" },
+    ),
+  scheduleTask: (id: string, scheduledAt: string | null) =>
+    request<{ task_id: string; scheduled_at: string | null; status: string }>(
+      `/api/tasks/${encodeURIComponent(id)}/schedule`,
+      { method: "POST", body: JSON.stringify({ scheduled_at: scheduledAt }) },
+    ),
+  workflowTemplates: () => request<WorkflowTemplate[]>("/api/workflows/templates"),
+  workflows: (limit = 100) => request<Workflow[]>(`/api/workflows${query({ limit })}`),
+  createWorkflow: (payload: {
+    name: string;
+    description?: string;
+    template_key?: string;
+    steps?: Array<{
+      key: string;
+      title: string;
+      role: string;
+      description?: string;
+      acceptance?: string;
+      depends_on?: string[];
+    }>;
+  }) => request<Workflow>("/api/workflows", { method: "POST", body: JSON.stringify(payload) }),
+  deleteWorkflow: (id: string) =>
+    request<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  workflowRuns: (params: { workflow_id?: string; limit?: number } = {}) =>
+    request<WorkflowRun[]>(`/api/workflows/runs${query(params)}`),
+  workflowRun: (id: string) => request<WorkflowRun>(`/api/workflows/runs/${encodeURIComponent(id)}`),
+  startWorkflowRun: (id: string, payload: { context?: string; triggered_by?: string } = {}) =>
+    request<WorkflowRun>(`/api/workflows/${encodeURIComponent(id)}/runs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  startTemplateRun: (templateKey: string, payload: { context?: string; triggered_by?: string } = {}) =>
+    request<WorkflowRun>(`/api/workflows/templates/${encodeURIComponent(templateKey)}/runs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  cancelWorkflowRun: (id: string, note = "") =>
+    request<WorkflowRun>(`/api/workflows/runs/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    }),
+  memory: (params: { query?: string; kind?: string; employee_id?: string; limit?: number } = {}) =>
+    request<MemorySearchResult>(`/api/memory${query(params)}`),
+  addMemory: (payload: {
+    kind?: string;
+    title: string;
+    content: string;
+    employee_id?: string | null;
+    task_id?: string | null;
+    tags?: string[];
+    importance?: number;
+    embed?: boolean;
+  }) =>
+    request<MemoryEntry>("/api/memory", { method: "POST", body: JSON.stringify(payload) }),
+  deleteMemory: (id: string) =>
+    request<{ ok: boolean }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  memoryStats: () => request<MemoryStats>("/api/memory/stats"),
 };
 
 export type { Artifact };

@@ -50,3 +50,11 @@ PREFERRED_MODELS = [
     "gemma3:12b",
     "deepseek-r1:7b",
 ]
+
+# Local embedding model used for long-term memory / RAG (no cloud calls).
+PREFERRED_EMBED_MODELS = [
+    "nomic-embed-text:latest",
+    "nomic-embed-text",
+    "mxbai-embed-large:latest",
+    "all-minilm:latest",
+]

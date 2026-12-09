@@ -30,11 +30,14 @@ from app.database.models import (
     utcnow,
 )
 from app.events.bus import bus, event
+from app.orchestration.scheduler import SchedulerError, TaskScheduler
 from app.services.ollama import OllamaError, ollama
 from app.services.conversations import ConversationEngine
+from app.services.memory import MemoryError, MemoryService
 from app.services.presentations import PresentationService
 from app.audio.tts import TTSService
 from app.audio.voices import VoiceIdentityManager
+from app.workflows.engine import WorkflowEngine, WorkflowError
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,10 @@ class Company:
         self.presentations = PresentationService(publish=self.publish)
         self.voices = VoiceIdentityManager()
         self.tts = TTSService(self.voices)
+        self.scheduler = TaskScheduler()
+        self.workflows = WorkflowEngine(self)
+        self.memory = MemoryService(self)
+        self._scheduler_task: asyncio.Task[Any] | None = None
 
     # ------------------------------------------------------------------ setup
     async def init(self) -> None:
@@ -194,6 +201,10 @@ class Company:
         self.paused = False
         self.stopped = False
         self.pause_event.set()
+        if self._scheduler_task is None or self._scheduler_task.done():
+            self._scheduler_task = asyncio.create_task(
+                self._scheduler_loop(), name="task-scheduler"
+            )
         for task_id in requeued_tasks:
             self.enqueue(task_id)
         await self.publish(event("agent.online", message="تم الاتصال بشركة Mustafa AI Virtual Company"))
@@ -417,6 +428,10 @@ class Company:
         parent_task_id: str | None = None,
         priority: int = 2,
         status: str = "queued",
+        dependency_ids: list[str] | None = None,
+        scheduled_at: datetime | None = None,
+        workflow_run_id: str | None = None,
+        workflow_step_key: str | None = None,
     ) -> Task:
         with SessionLocal() as db:
             employee = db.get(Employee, assigned_to) if assigned_to else None
@@ -432,17 +447,33 @@ class Company:
                 priority=priority,
                 status=status,
                 model=employee.model if employee else "",
+                scheduled_at=scheduled_at,
+                workflow_run_id=workflow_run_id,
+                workflow_step_key=workflow_step_key,
             )
             db.add(task)
             db.commit()
             db.refresh(task)
             task_id = task.id
-            employee_name = employee.name if employee else ""
-        return task
+        for dependency_id in dependency_ids or []:
+            self.scheduler.add_dependency(task_id, dependency_id)
+        if dependency_ids or scheduled_at is not None:
+            self.scheduler.evaluate_now(task_id)
+            with SessionLocal() as db:
+                refreshed = db.get(Task, task_id)
+                if refreshed is not None:
+                    return refreshed
+        with SessionLocal() as db:
+            return db.get(Task, task_id)  # type: ignore[return-value]
 
     def enqueue(self, task_id: str) -> None:
-        if self.runner:
-            self.runner.schedule(task_id)
+        if not self.runner:
+            return
+        with SessionLocal() as db:
+            task = db.get(Task, task_id)
+            if task is None or task.status != "queued":
+                return
+        self.runner.schedule(task_id)
 
     async def assign_task(self, task: Task, *, message: str) -> None:
         if task.assigned_to:
@@ -502,8 +533,8 @@ class Company:
             task = db.get(Task, task_id)
             if not task:
                 raise ValueError("المهمة غير موجودة")
-            if task.status not in {"failed", "cancelled"}:
-                raise ValueError("يمكن إعادة محاولة المهام الفاشلة أو الملغاة فقط")
+            if task.status not in {"failed", "cancelled", "dependency_failed"}:
+                raise ValueError("يمكن إعادة محاولة المهام الفاشلة أو الملغاة أو المتأثرة باعتمادية فقط")
             if not task.assigned_to:
                 raise ValueError("المهمة غير مسندة إلى موظف")
             task.status = "queued"
@@ -515,8 +546,16 @@ class Company:
             task.pending_action = ""
             db.commit()
             db.refresh(task)
+            # A retried dependency may not release anything until it completes,
+            # but its dependents should at least be re-evaluated honestly.
+            self.scheduler.reevaluate_dependents(task_id)
+            self.scheduler.evaluate_now(task_id)
+            with SessionLocal() as db2:
+                refreshed = db2.get(Task, task_id)
+                if refreshed is not None and refreshed.status != "queued":
+                    return refreshed
         self.enqueue(task_id)
-        return task
+        return refreshed  # type: ignore[return-value]
 
     def reassign_task(self, task_id: str, assignee: str, note: str = "") -> Task:
         with SessionLocal() as db:
@@ -618,6 +657,8 @@ class Company:
             db.commit()
             failed_ids = [t.id for t in running]
             employee_ids = [e.id for e in employees]
+        for task_id in failed_ids:
+            self.scheduler.on_task_failed(task_id)
         for employee_id in employee_ids:
             await self.set_state(employee_id, status="offline", animation="idle", online=False, current_task_id=None)
         for task_id in failed_ids:
@@ -748,6 +789,12 @@ class Company:
                 },
             )
         )
+        await self.memory.remember_meeting(
+            meeting_id=meeting_id,
+            title=title,
+            minutes=minutes,
+            action_items=created,
+        )
         return {
             "ok": True,
             "meeting_id": meeting_id,
@@ -820,6 +867,9 @@ class Company:
             "result": task.result,
             "error": task.error,
             "steps": task.steps,
+            "scheduled_at": Company._iso(task.scheduled_at),
+            "workflow_run_id": task.workflow_run_id,
+            "workflow_step_key": task.workflow_step_key,
             "created_at": Company._iso(task.created_at),
             "started_at": Company._iso(task.started_at),
             "completed_at": Company._iso(task.completed_at),
@@ -899,6 +949,14 @@ class Company:
             presentation_dtos = self.presentations.list(limit=30)
         except Exception:
             presentation_dtos = []
+        try:
+            workflow_runs = self.workflows.list_runs(limit=12)
+        except Exception:
+            workflow_runs = []
+        try:
+            memory_stats = self.memory.stats()
+        except Exception:
+            memory_stats = {"total": 0, "embedded": 0, "lexical_only": 0}
 
         return {
             "employees": employee_dtos,
@@ -909,6 +967,8 @@ class Company:
             "meetings": meeting_dtos,
             "conversations": conversation_dtos,
             "presentations": presentation_dtos,
+            "workflow_runs": workflow_runs,
+            "memory": memory_stats,
             "settings": self.get_settings(),
             "stats": {
                 "total_employees": len(employees),
@@ -1015,12 +1075,101 @@ class Company:
             logger.debug("ambient conversation skipped", exc_info=True)
 
     async def shutdown(self) -> None:
+        if self._scheduler_task is not None:
+            self._scheduler_task.cancel()
+            await asyncio.gather(self._scheduler_task, return_exceptions=True)
+            self._scheduler_task = None
         for task in list(self._background):
             task.cancel()
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
         if self.runner:
             await self.runner.cancel_all()
+
+    # ----------------------------------------------------- dependencies & workflows
+    async def _scheduler_loop(self) -> None:
+        """Periodic promotion of scheduled/unblocked tasks (real DB state only)."""
+        while True:
+            await asyncio.sleep(5.0)
+            if self.stopped or self.paused:
+                continue
+            try:
+                ready = self.scheduler.tick()
+            except Exception:  # pragma: no cover - scheduler must not kill loop
+                logger.exception("Scheduler tick failed")
+                continue
+            for task_id in ready:
+                self.enqueue(task_id)
+                await self.publish(
+                    event(
+                        "task.unblocked",
+                        task_id=task_id,
+                        message="أصبحت المهمة جاهزة للتنفيذ (اكتملت الاعتماديات أو حان موعدها)",
+                        data={"scheduler": True},
+                    )
+                )
+
+    async def on_task_completed(self, task_id: str) -> None:
+        ready = self.scheduler.on_task_completed(task_id)
+        for dependent_id in ready:
+            self.enqueue(dependent_id)
+            await self.publish(
+                event(
+                    "task.unblocked",
+                    task_id=dependent_id,
+                    message="أصبحت المهمة جاهزة بعد اكتمال اعتماديتها",
+                    data={"dependency_completed": task_id},
+                )
+            )
+        await self.workflows.handle_task_completed(task_id)
+
+    async def on_task_failed(self, task_id: str) -> None:
+        affected = self.scheduler.on_task_failed(task_id)
+        for dependent_id in affected:
+            await self.publish(
+                event(
+                    "task.blocked",
+                    task_id=dependent_id,
+                    message="تعطّلت الاعتمادية؛ لم تُشغَّل المهمة التابعة",
+                    data={"dependency_failed": task_id},
+                )
+            )
+        await self.workflows.handle_task_failed(task_id)
+
+    async def on_task_cancelled(self, task_id: str) -> None:
+        affected = self.scheduler.on_task_failed(task_id)
+        for dependent_id in affected:
+            await self.publish(
+                event(
+                    "task.blocked",
+                    task_id=dependent_id,
+                    message="أُلغيت الاعتمادية؛ لم تُشغَّل المهمة التابعة",
+                    data={"dependency_cancelled": task_id},
+                )
+            )
+        await self.workflows.handle_task_cancelled(task_id)
+
+    async def remember_task(
+        self,
+        *,
+        task: Task,
+        employee: Employee | None,
+        summary: str,
+        detail: str = "",
+        outcome: str = "completed",
+    ) -> None:
+        try:
+            await self.memory.remember_task_result(
+                task_id=task.id,
+                title=task.title,
+                employee_id=employee.id if employee else task.assigned_to,
+                summary=summary,
+                detail=detail,
+                outcome=outcome,
+            )
+        except Exception:  # memory must never break task completion
+            logger.debug("task memory capture failed", exc_info=True)
+
 
 
 company = Company()

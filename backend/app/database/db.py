@@ -54,6 +54,9 @@ def ensure_schema() -> None:
         },
         "tasks": {
             "pending_action": "TEXT NOT NULL DEFAULT ''",
+            "scheduled_at": "DATETIME",
+            "workflow_run_id": "VARCHAR(40)",
+            "workflow_step_key": "VARCHAR(80)",
         },
         "meetings": {
             "agenda": "TEXT NOT NULL DEFAULT ''",
