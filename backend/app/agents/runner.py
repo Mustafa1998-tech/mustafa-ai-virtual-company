@@ -26,7 +26,7 @@ from app.config import (
     AGENT_TEMPERATURE,
 )
 from app.database.db import SessionLocal
-from app.database.models import Employee, Message, Task, ToolExecution, utcnow
+from app.database.models import Employee, Message, Presentation, Task, ToolExecution, utcnow
 from app.events.bus import event
 from app.services.ollama import OllamaError, ollama
 from app.services.permissions import PermissionEngine
@@ -283,7 +283,12 @@ class AgentRunner:
                 lines.append(f"نص الرسالة: {origin.content[:1200]}")
                 lines.append(
                     "الرد النهائي على المرسل يجب أن يكون ملخصاً واضحاً عبر finish_task. "
-                    "إذا طلبت الرسالة تنفيذاً أو إصلاحاً، نفّذ الأدوات الفعلية أولاً ولا تدّعِ إنجازاً بلا دليل."
+                    "إذا طلبت الرسالة تنفيذاً أو إصلاحاً، نفّذ الأدوات الفعلية أولاً ولا تدّعِ إنجازاً بلا دليل. "
+                    "وإذا كانت الرسالة سؤالاً فأجب عنه مباشرة بمعلومة حقيقية (استخدم list_files/read_file عند الحاجة)، "
+                    "ولا تعرّف بنفسك ولا بمنصبك إلا إذا طُلب ذلك صراحة. "
+                    "ممنوع منعاً باتاً أن يصف الرد نفسه (مثل «ردت على السؤال مباشرة») أو أن يكرر عبارة من هذه التعليمات؛ "
+                    "يجب أن يذكر الرد النهائي معلومة محددة من السياق أدناه: اسم ملف فعلي من قائمة الملفات، "
+                    "أو عنوان مهمة وحالتها، أو عنوان عرض ومعرّفه."
                 )
             if tool_rows:
                 lines.append("")
@@ -520,7 +525,7 @@ class AgentRunner:
             action = data.get("action") or {}
             if not isinstance(action, dict):
                 action = {}
-            tool_name = str(action.get("tool") or "").strip()
+            tool_name = normalize_tool_name(str(action.get("tool") or ""))
             args = action.get("args") or {}
             if not isinstance(args, dict):
                 args = {}
@@ -543,6 +548,13 @@ class AgentRunner:
                 if violation:
                     tool_results.append(f"finish_task مرفوض: {violation}")
                     continue
+                if direct_answer and origin is not None:
+                    answer_violation = self._direct_answer_violation(
+                        origin.content, str(args.get("summary") or last_say or "")
+                    )
+                    if answer_violation:
+                        tool_results.append(f"finish_task مرفوض: {answer_violation}")
+                        continue
                 return ToolOutcome(text="finished", finished=True, final=self._finish_payload(args, tool_results))
 
             if not tool_name:
@@ -624,6 +636,27 @@ class AgentRunner:
     ) -> ToolOutcome:
         joined = "\n".join(tool_results)
         if origin is not None and last_say.strip():
+            violation = self._direct_answer_violation(origin.content, last_say)
+            if violation:
+                grounded, grounded_files = self._grounded_answer(employee, origin)
+                if grounded:
+                    return ToolOutcome(
+                        finished=True,
+                        text="grounded-answer",
+                        final={
+                            "summary": grounded[:6000],
+                            "deliverables": grounded_files,
+                            "verification": (
+                                "رُفض رد الوكيل لعدم كفايته (لا إجابة فعلية)، "
+                                "فجُمّعت الإجابة من حالة النظام الفعلية: "
+                                "ملفات مساحة العمل والمهام والعروض المسجلة."
+                            ),
+                            "tool_results": tool_results[-3:],
+                        },
+                    )
+                raise AgentFailure(
+                    "لم يقدّم الوكيل إجابة حقيقية عن رسالة المرسل: " + violation
+                )
             return ToolOutcome(
                 finished=True,
                 text="salvaged",
@@ -634,6 +667,23 @@ class AgentRunner:
                     "tool_results": tool_results[-3:],
                 },
             )
+        if origin is not None and not self._message_requires_action(origin.content):
+            grounded, grounded_files = self._grounded_answer(employee, origin)
+            if grounded:
+                return ToolOutcome(
+                    finished=True,
+                    text="grounded-answer",
+                    final={
+                        "summary": grounded[:6000],
+                        "deliverables": grounded_files,
+                        "verification": (
+                            "لم يقدّم الوكيل نص إجابة، "
+                            "فجُمّعت الإجابة من حالة النظام الفعلية: "
+                            "ملفات مساحة العمل والمهام والعروض المسجلة."
+                        ),
+                        "tool_results": tool_results[-3:],
+                    },
+                )
         files = sorted(set(re.findall(r"write_file: تمت كتابة ([^\s(]+)", joined)))[:10]
         if delegated:
             return ToolOutcome(
@@ -691,6 +741,78 @@ class AgentRunner:
             "tool_results": tool_results[-4:],
         }
 
+    def _grounded_answer(
+        self, employee: Employee, origin: Message | None
+    ) -> tuple[str, list[str]]:
+        """Assemble a factual answer from real system state (last resort).
+
+        Used only when the model's own replies were rejected as non-answers,
+        so the sender still receives a truthful, evidence-based response
+        instead of a fake success or a bare failure. Returns ("", []) when
+        there is nothing grounded to say.
+        """
+        files: list[str] = []
+        try:
+            root = self._workspace_root(employee)
+            for relative in (".", "workspace"):
+                try:
+                    listing = workspace.list_files(relative, root)
+                except Exception:
+                    continue
+                if not listing.ok:
+                    continue
+                for line in listing.output.splitlines():
+                    cleaned = line.strip()
+                    if cleaned.startswith("FILE "):
+                        name = cleaned[5:].strip()
+                        if name and name not in files:
+                            files.append(name)
+        except Exception:
+            files = []
+        with SessionLocal() as db:
+            task_rows = db.scalars(
+                select(Task)
+                .where(Task.assigned_to == employee.id)
+                .order_by(Task.created_at.desc())
+                .limit(10)
+            ).all()
+            presentations = db.scalars(
+                select(Presentation)
+                .where(Presentation.presenter_employee_id == employee.id)
+                .order_by(Presentation.created_at.desc())
+                .limit(3)
+            ).all()
+        origin_task_id = origin.task_id if origin is not None else None
+        tasks = [row for row in task_rows if row.id != origin_task_id][:5]
+        if not files and not tasks and not presentations:
+            return "", []
+        parts = ["الإجابة من حالة النظام الفعلية الآن:"]
+        question = (origin.content if origin is not None else "") or ""
+        if any(
+            marker in question.lower()
+            for marker in ("اسمك", "دورك", "من انت", "من أنت", "your name", "your role", "who are you")
+        ):
+            parts.append(
+                f"اسمي {employee.name} ({employee.title_en}). دوري: {employee.title}."
+            )
+        if files:
+            parts.append("ملفات مساحة عملي: " + "، ".join(files[:12]) + ".")
+        if tasks:
+            parts.append(
+                "أحدث مهامي: "
+                + "؛ ".join(f"{row.title} ({row.status})" for row in tasks)
+                + "."
+            )
+        if presentations:
+            rendered = "؛ ".join(
+                f"{row.title} [{row.id}] ({row.status})" for row in presentations
+            )
+            parts.append(
+                f"عروضي: {rendered}. "
+                "العروض تظهر على شاشة الشركة في المكتب ثلاثي الأبعاد وفي صفحة شاشة العرض في المتصفح."
+            )
+        return "\n".join(parts), files[:12]
+
     @staticmethod
     def _origin_message(task: Task, employee_id: str) -> Message | None:
         """Return the incoming message that created this task, if any.
@@ -716,6 +838,131 @@ class AgentRunner:
             "run", "build", "deploy",
         )
         return any(hint in lowered for hint in hints)
+
+    @staticmethod
+    def _answer_tokens(text: str) -> set[str]:
+        tokens: set[str] = set()
+        for raw in re.split(r"[^\w\u0600-\u06FF]+", (text or "").lower()):
+            token = raw.strip()
+            if not token:
+                continue
+            token = token.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+            token = token.replace("ة", "ه").replace("ى", "ي")
+            token = token.strip("؟?،؛:«»\"'()[]")
+            if token.startswith("ال") and len(token) > 4:
+                token = token[2:]
+            if len(token) > 2 and token not in AgentRunner.QUESTION_STOPWORDS:
+                tokens.add(token)
+        return tokens
+
+    QUESTION_STOPWORDS = {
+        "هل", "ما", "ماذا", "اين", "كيف", "لماذا", "متي", "في", "من", "علي",
+        "عن", "الي", "هذا", "هذه", "ذلك", "التي", "الذي", "هو", "هي", "هم",
+        "مع", "او", "ثم", "قد", "كان", "تكون", "يا", "اذا", "ان", "لا", "نعم",
+        "لي", "لك", "به", "بها", "فيه", "فيها", "كل", "شي",
+        "where", "what", "how", "why", "who", "when", "the", "is", "are", "you",
+    }
+
+    @staticmethod
+    def _direct_answer_violation(origin_content: str, summary: str) -> str:
+        """Reject generic non-answers when the sender asked a question.
+
+        Small local models tend to answer a question with "my name is ..." or
+        "I answered directly". Neither carries information, so the loop asks
+        once more with an explicit correction instead of completing the task
+        with a dodge.
+        """
+        text = (summary or "").strip()
+        question = (origin_content or "").strip()
+        if not text:
+            return "الرد النهائي فارغ؛ أجب عن رسالة المرسل بمعلومة حقيقية."
+        lowered = text.lower()
+        is_question = (
+            "؟" in question
+            or "?" in question
+            or question.lower().startswith(
+                ("اين", "أين", "ما ", "ماذا", "كيف", "هل", "لماذا", "where", "what", "how", "why", "who")
+            )
+        )
+        if not is_question:
+            return ""
+        about_self = any(
+            marker in question.lower()
+            for marker in (
+                "اسمك",
+                "دورك",
+                "من انت",
+                "من أنت",
+                "your name",
+                "your role",
+                "who are you",
+            )
+        )
+        if about_self:
+            return ""
+        generic = (
+            "اسمي ",
+            "دوري في الشركة",
+            "أنا مسؤول عن",
+            "اعمل مع فريق",
+            "أعمل مع فريق",
+            "my name is",
+            "my role",
+            "i am responsible",
+        )
+        if any(marker in lowered for marker in generic):
+            return (
+                "الرد تعريفي عام عن نفسك بدل الإجابة عن سؤال المرسل. "
+                "أجب عن السؤال مباشرة بمعلومات حقيقية من السياق (الملفات، المهام، الحالة) "
+                "دون تعريف بنفسك ولا بمنصبك."
+            )
+        meta = (
+            "ردت على السؤال",
+            "أجبت على السؤال",
+            "تم الرد على",
+            "answered the question",
+            "responded directly",
+            "رد مباشر",
+        )
+        if any(marker in text for marker in meta):
+            return (
+                "الرد يصف الرد نفسه ولا يحتوي إجابة. اكتب الإجابة الفعلية عن السؤال "
+                "بمعلومات من السياق (مثل مكان الملفات أو حالة المهمة)."
+            )
+        dump_markers = (
+            "[ok]",
+            "[error]",
+            "write_file على [",
+            "read_file على [",
+            "run_tests على [",
+        )
+        if any(marker in text for marker in dump_markers):
+            return (
+                "الرد منسوخ من سجل الأدوات الخام بدل إجابة مقروءة. "
+                "لخّص الإجابة بجملك الخاصة دون نسخ سجلات الأدوات."
+            )
+        normalized = " ".join(text.split())
+        if len(normalized) >= 144:
+            window = 48
+            counts: dict[str, int] = {}
+            for start in range(0, len(normalized) - window + 1):
+                chunk = normalized[start : start + window]
+                counts[chunk] = counts.get(chunk, 0) + 1
+                if counts[chunk] >= 3:
+                    return (
+                        "الرد يحتوي تكراراً آلياً لأجزاء منسوخة من السياق. "
+                        "اكتب إجابة موجزة جديدة بكلماتك الخاصة."
+                    )
+        if len(text) > 1800:
+            return "الرد طويل جداً وغير مركز. اختصره في إجابة مباشرة من فقرة أو فقرتين."
+        question_tokens = AgentRunner._answer_tokens(question)
+        answer_tokens = AgentRunner._answer_tokens(text)
+        if question_tokens and not (question_tokens & answer_tokens):
+            return (
+                "الرد لا يتضمن أي معلومة مرتبطة بالسؤال. اذكر الجواب الفعلي "
+                f"(كلمات السؤال المهمة: {'، '.join(sorted(question_tokens)[:6])})."
+            )
+        return ""
 
     def _validate_finish(
         self, task: Task, employee: Employee, allowed: set[str], tool_results: list[str]

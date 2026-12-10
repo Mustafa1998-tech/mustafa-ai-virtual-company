@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
+import pytest
+
+from app.agents import runner as runner_module
+from app.agents.runner import AgentFailure
 from app.database.db import SessionLocal
 from app.database.models import Employee, Message, Task
 from app.services.company import company
@@ -165,6 +170,126 @@ def test_direct_question_salvage_uses_the_agent_answer() -> None:
         )
         assert outcome.finished is True
         assert "مهندس البرمجيات" in outcome.final["summary"]
+
+
+def test_generic_self_intro_is_rejected_when_the_sender_asked_a_real_question() -> None:
+    with client():
+        runner = company.runner
+        assert runner is not None
+        intro = (
+            "اسمي مهندس البرمجيات. دوري في الشركة هو تطوير واجهات API "
+            "وأنا مسؤول عن ضمان جودة المنتجات."
+        )
+        rejection = runner._direct_answer_violation("اين نظام اداره المهام؟", intro)
+        assert "تعريفي" in rejection
+
+        real_answer = (
+            "نظام إدارة المهام موجود في مساحة عملي: schema.sql وbackend_app.py "
+            "وindex.html، وواجهته الخلفية /api/tasks في هذا المشروع."
+        )
+        assert runner._direct_answer_violation("اين نظام اداره المهام؟", real_answer) == ""
+
+        # A statement about the reply itself is not an answer either.
+        meta = runner._direct_answer_violation(
+            "اين نظام اداره المهام؟", "ردت على السؤال مباشرة."
+        )
+        assert "إجابة" in meta
+
+        # Copied tool-log dumps and mechanical repetition are not answers.
+        dump = "تم عرض نظام إدارة المهام على الشاشة. " + (
+            "- [ok] write_file على [task_x]: تمت كتابة workspace/README.md (334 حرفاً) " * 4
+        )
+        assert runner._direct_answer_violation(
+            "اين نظام اداره المهام الطلبته منك اعرضه علي شاشه العرض", dump
+        )
+        repeated_segment = "نظام إدارة المهام موجود في مساحة عملي في الملفات التالية ذات الصلة بالمشروع. "
+        assert runner._direct_answer_violation(
+            "اين نظام اداره المهام؟", repeated_segment * 4
+        )
+
+        # Unrelated filler is rejected by keyword overlap.
+        filler = runner._direct_answer_violation(
+            "اين نظام اداره المهام؟", "كل شيء تمام وشكراً لك."
+        )
+        assert filler
+
+        # Identity questions may legitimately be answered with an introduction.
+        assert runner._direct_answer_violation("ما اسمك وما دورك؟", intro) == ""
+        # Ordinary chat is not policed.
+        assert runner._direct_answer_violation("مرحباً", intro) == ""
+
+
+def test_salvage_uses_grounded_answer_when_model_dodges(monkeypatch) -> None:
+    with client():
+        task_id, _, _ = _make_message_task("ceo", "developer", "اين نظام اداره المهام؟")
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+        grounded_text = (
+            "الإجابة من حالة النظام الفعلية الآن:\nملفات مساحة عملي: schema.sql."
+        )
+        monkeypatch.setattr(
+            runner,
+            "_grounded_answer",
+            lambda emp, origin: (grounded_text, ["schema.sql"]),
+        )
+        origin = runner._origin_message(task, employee.id)
+        outcome = runner._salvage(
+            employee=employee,
+            allowed=set(),
+            tool_results=[],
+            wrote_file=False,
+            tests_ok=False,
+            delegated=False,
+            origin=origin,
+            last_say="ردت على السؤال مباشرة.",
+        )
+        assert outcome.finished is True
+        assert outcome.final["summary"] == grounded_text
+        assert "حالة النظام الفعلية" in outcome.final["verification"]
+
+
+def test_salvage_fails_honestly_when_no_grounding_available(monkeypatch) -> None:
+    with client():
+        task_id, _, _ = _make_message_task("ceo", "developer", "اين نظام اداره المهام؟")
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+        monkeypatch.setattr(runner, "_grounded_answer", lambda emp, origin: ("", []))
+        origin = runner._origin_message(task, employee.id)
+        with pytest.raises(AgentFailure):
+            runner._salvage(
+                employee=employee,
+                allowed=set(),
+                tool_results=[],
+                wrote_file=False,
+                tests_ok=False,
+                delegated=False,
+                origin=origin,
+                last_say="ردت على السؤال مباشرة.",
+            )
+
+
+def test_grounded_answer_uses_real_workspace_listing(monkeypatch) -> None:
+    with client():
+        task_id, _, _ = _make_message_task("ceo", "developer", "اين نظام اداره المهام؟")
+        task, employee = _load(task_id, "developer")
+        runner = company.runner
+        assert runner is not None
+        origin = runner._origin_message(task, employee.id)
+
+        def fake_list(relative=".", root=None):
+            if relative == ".":
+                return SimpleNamespace(ok=True, output="DIR workspace")
+            return SimpleNamespace(
+                ok=True,
+                output="FILE workspace/schema.sql\nFILE workspace/index.html",
+            )
+
+        monkeypatch.setattr(runner_module.workspace, "list_files", fake_list)
+        text, files = runner._grounded_answer(employee, origin)
+        assert "schema.sql" in text
+        assert any("schema.sql" in name for name in files)
 
 
 def test_reply_to_ceo_is_redirected_to_finish_task() -> None:
