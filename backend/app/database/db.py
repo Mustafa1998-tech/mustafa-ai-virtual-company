@@ -63,6 +63,12 @@ def ensure_schema() -> None:
             "workflow_step_key": "VARCHAR(80)",
             "goal_id": "VARCHAR(40)",
         },
+        "workstations": {
+            "kind": "VARCHAR(24) NOT NULL DEFAULT 'desk'",
+            "label": "VARCHAR(40) NOT NULL DEFAULT ''",
+            "color": "VARCHAR(16) NOT NULL DEFAULT ''",
+            "goal_id": "VARCHAR(40)",
+        },
         "meetings": {
             "agenda": "TEXT NOT NULL DEFAULT ''",
             "minutes": "TEXT NOT NULL DEFAULT ''",
