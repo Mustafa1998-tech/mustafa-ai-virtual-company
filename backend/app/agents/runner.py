@@ -426,6 +426,14 @@ class AgentRunner:
                 return
             if task.status != "queued":
                 return
+            # Respect CEO pause before any state change: a paused company
+            # must not mark tasks running/failed (e.g. missing model).
+            await self._wait_if_paused(task)
+            if self.company.stopped:
+                return
+            task, employee = self._load(task_id)
+            if not task or not employee or task.status != "queued":
+                return
             if not employee.online:
                 await self._fail(task, "الموظف غير متصل؛ لم تُنفَّذ المهمة")
                 return
@@ -1488,7 +1496,7 @@ class AgentRunner:
             task = db.get(Task, task_id)
             if not task:
                 return False
-            if task.status not in {"queued", "running", "awaiting_approval"}:
+            if task.status not in {"queued", "running", "awaiting_approval", "blocked", "scheduled"}:
                 return False
             task.status = "cancelled"
             task.error = "أُلغيت المهمة بقرار المدير التنفيذي"
