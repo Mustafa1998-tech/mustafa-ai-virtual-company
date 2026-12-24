@@ -158,6 +158,13 @@ export class AvatarManager {
   applySnapshot(snapshot: Snapshot): void {
     if (!this.ready) return;
     for (const employee of snapshot.employees) {
+      const released = employee.archived
+        || (employee.origin === "dynamic" && employee.pod_status === "none"
+            && employee.location === "archive");
+      if (released) {
+        this.managed.get(employee.id)?.avatar.setVisible(false);
+        continue;
+      }
       const home = seatForEmployee(this.refs, employee);
       let managed = this.managed.get(employee.id);
       if (managed) {
