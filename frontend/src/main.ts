@@ -445,12 +445,22 @@ function mountEnterpriseUi(): void {
       <button type="button" data-preset="ceo">المدير التنفيذي</button>
       <button type="button" data-preset="development">التطوير</button>
       <button type="button" data-preset="meeting">الاجتماعات</button>
+      <button type="button" data-preset="pods">وكلاء جدد</button>
     </div>
+    <button type="button" class="enterprise-hide" aria-label="إخفاء الواجهة لعرض المكتب كاملاً">إخفاء الواجهة</button>
     <button type="button" class="enterprise-lighting" aria-label="تبديل إضاءة النهار والليل"></button>
     <div class="enterprise-kpis" aria-live="polite">جارٍ تحميل المؤشرات…</div>
     <button type="button" class="enterprise-key">مفتاح API</button>`;
   document.body.appendChild(bar);
 
+  bar.querySelector<HTMLButtonElement>(".enterprise-hide")!.addEventListener("click", () => {
+    document.body.classList.toggle("ui-hidden");
+  });
+  const dock = document.querySelector(".control-dock");
+  const kpiSlot = document.querySelector("[data-kpi-slot]");
+  const sideBody = document.querySelector(".side-body");
+  if (kpiSlot && sideBody) sideBody.prepend(kpiSlot);
+  if (dock && kpiSlot) kpiSlot.appendChild(dock);
   bar.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => scene.goToPreset(btn.dataset.preset as CameraPreset));
   });
@@ -477,6 +487,7 @@ function mountEnterpriseUi(): void {
   });
 
   const kpis = bar.querySelector<HTMLElement>(".enterprise-kpis")!;
+  if (kpiSlot) kpiSlot.prepend(kpis);
   const refreshKpis = async () => {
     try {
       const m = await api.metrics();
@@ -504,11 +515,21 @@ function mountEnterpriseUi(): void {
         placeholder="اطلب هدفاً… مثال: عيّن وكيل دكتور أشعة، أو فريق مبيعات لمنتج جديد"
         aria-label="اطلب هدفاً أو مهمة" />
       <button type="submit" class="goal-submit">تنفيذ الهدف</button>
-    </form>`;
+    </form>
+    <div class="goal-examples">
+      <button type="button" data-goal-example="عيّن وكيل مبيعات لمنتج جديد واجلب عملاء">وكيل مبيعات</button>
+      <button type="button" data-goal-example="عيّن وكيل دكتور أشعة ينظم الدراسات ويحضر مسودة تقرير">دكتور أشعة</button>
+      <button type="button" data-goal-example="عيّن وكيل معلم يشرح الرياضيات لطلاب الثانوي">معلم</button>
+    </div>`;
   document.body.appendChild(goalBar);
   const goalForm = goalBar.querySelector<HTMLFormElement>(".goal-form")!;
   const goalInput = goalBar.querySelector<HTMLInputElement>(".goal-input")!;
   const goalPlan = goalBar.querySelector<HTMLElement>(".goal-plan")!;
+  goalBar.querySelectorAll<HTMLButtonElement>("[data-goal-example]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      goalInput.value = btn.dataset.goalExample ?? "";
+      goalInput.focus();
+    }));
   goalForm.addEventListener("submit", (event) => {
     event.preventDefault();
     const prompt = goalInput.value.trim();
@@ -528,7 +549,7 @@ function mountEnterpriseUi(): void {
           goal = await api.createGoal(prompt, true);
         }
         const agents = goal.agents
-          .map((a) => `${a.name} (${a.title}${a.created ? " — جديد" : " — إعادة استخدام"}${a.regulated ? " — بموافقة بشرية" : ""})`)
+          .map((a) => `${a.name} (${a.title}${a.created ? " — جديد" : " — إعادة استخدام"}${a.regulated ? " — بموافقة بشرية" : ""}${a.pod_label ? ` — ${a.pod_label}` : a.pod_status === "queued" ? " — قائمة انتظار المكاتب" : ""})`)
           .join(" · ");
         const tasks = goal.tasks
           .map((t) => `${t.title} ← ${t.assigned_name} [${t.status}]`)
@@ -559,7 +580,9 @@ function mountEnterpriseUi(): void {
     </div>
     <div class="browser-sessions"></div>
     <button type="button" class="browser-new">جلسة متصفح معزولة جديدة</button>`;
-  document.body.appendChild(browserCard);
+  const browserSlot = document.querySelector("[data-browser-slot]");
+  if (browserSlot) browserSlot.appendChild(browserCard);
+  else document.body.appendChild(browserCard);
   const browserState = browserCard.querySelector<HTMLElement>(".browser-state")!;
   const browserSessions = browserCard.querySelector<HTMLElement>(".browser-sessions")!;
   const refreshBrowser = async (): Promise<void> => {
