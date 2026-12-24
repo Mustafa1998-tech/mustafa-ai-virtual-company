@@ -31,7 +31,8 @@ from app.database.models import (
 )
 from app.events.bus import event
 from app.services.goal_planner import AgentSpec, GoalPlan, plan_goal
-from app.services.office_manager import OfficeManager
+from app.services.markdown_memory import markdown_memory
+from app.services.pods import allocate_pod, pod_payload
 from app.services.workspaces import WorkspaceManager
 
 logger = logging.getLogger(__name__)
@@ -88,25 +89,6 @@ class GoalService:
         ) or 0
         name = spec.name if same_name == 0 else f"{spec.name} {same_name + 1}"
 
-        occupied = {
-            row.employee_id
-            for row in db.query(Workstation).filter(Workstation.employee_id.is_not(None)).all()
-        }
-        occupied_ids = {
-            row.id for row in db.query(Workstation).filter(Workstation.employee_id.is_not(None)).all()
-        }
-        position = next(
-            (p for p in OfficeManager().positions if p.id not in occupied_ids), None
-        )
-        if position is not None:
-            desk_x, desk_z, facing = position.x, position.z, position.rotation
-        else:
-            # Overflow grid: the 3D frontend builds a dynamic workstation here.
-            slot = dynamic_count
-            desk_x = -11.0 + (slot % 6) * 4.2
-            desk_z = 9.5 + (slot // 6) * 3.0
-            facing = 0.0
-
         employee = Employee(
             id=employee_id,
             name=name,
@@ -122,10 +104,10 @@ class GoalService:
             online=True,
             location="desk",
             avatar_key=spec.avatar_key,
-            desk_x=desk_x,
+            desk_x=0.0,
             desk_y=0.0,
-            desk_z=desk_z,
-            facing=facing,
+            desk_z=8.15,
+            facing=3.141592653589793,
             provisioning_status="ready",
             origin="dynamic",
             role_key=spec.role_key,
@@ -156,21 +138,23 @@ class GoalService:
             db.add(EmployeeSkill(employee_id=employee_id, skill_id=skill.id))
         for tool in sorted(set(spec.tools)):
             db.add(EmployeePermission(employee_id=employee_id, tool_name=tool, permission_level="allow"))
-        if position is not None:
-            station = db.get(Workstation, position.id)
-            if station is None:
-                station = Workstation(
-                    id=position.id, zone_id=position.zone_id,
-                    position_x=position.x, position_y=position.y, position_z=position.z,
-                    rotation=position.rotation,
-                )
-                db.add(station)
-            station.status = "occupied"
-            station.employee_id = employee_id
+        pod = allocate_pod(db, employee, goal_id)
         db.add(ProvisioningLog(
             employee_id=employee_id, operation="dynamic_agent_created", status="ok",
             details=f"role={spec.role_key} goal={goal_id} reason={spec.reason}",
         ))
+        memory_path = markdown_memory.append_agent(
+            employee_id, "إنشاء الوكيل والمكتب المؤقت",
+            f"- الهدف: `{goal_id}`\n- سبب الإنشاء: {spec.reason}\n"
+            f"- المهارات: {', '.join(spec.skills)}\n"
+            f"- مؤشرات النجاح: {', '.join(spec.success_metrics)}\n"
+            f"- المكتب المؤقت: {pod.get('pod_label') or 'قائمة انتظار المكاتب'} "
+            f"({pod.get('pod_status')})",
+            name=name, title=spec.title, role_key=spec.role_key,
+            department=spec.department,
+        )
+        employee._memory_path = markdown_memory.relative(memory_path)  # type: ignore[attr-defined]
+        employee._pod = pod  # type: ignore[attr-defined]
         return employee
 
     # ------------------------------------------------------------------- goals
@@ -239,6 +223,19 @@ class GoalService:
                 existing = self._find_reusable(db, spec)
                 if existing is not None:
                     employee, created = existing, False
+                    pod = allocate_pod(db, employee, goal.id)
+                    memory_path = markdown_memory.append_agent(
+                        employee.id, "إعادة استخدام في هدف جديد",
+                        f"- الهدف: `{goal.id}` — {plan.title}\n"
+                        f"- طلب المستخدم: {prompt}\n"
+                        f"- المكتب المؤقت: {pod.get('pod_label') or 'قائمة انتظار المكاتب'} "
+                        f"({pod.get('pod_status')})\n"
+                        "- قبل التنفيذ تُقرأ ذاكرة Markdown هذه وتُحقن ملخصاً في السياق.",
+                        name=employee.name, title=employee.title,
+                        role_key=employee.role_key, department=employee.department,
+                    )
+                    employee._memory_path = markdown_memory.relative(memory_path)  # type: ignore[attr-defined]
+                    employee._pod = pod  # type: ignore[attr-defined]
                 else:
                     employee, created = self._create_agent(db, spec, goal.id, model), True
                 role_to_employee[spec.role_key] = employee
@@ -254,6 +251,8 @@ class GoalService:
                     "tools": spec.tools,
                     "skills": spec.skills,
                     "reason": spec.reason,
+                    **getattr(employee, "_pod", {}),
+                    "memory_path": getattr(employee, "_memory_path", ""),
                 })
             db.commit()
             goal_id = goal.id
@@ -301,7 +300,8 @@ class GoalService:
             for employee in role_to_employee.values():
                 row = db.get(Employee, employee.id)
                 if row is not None:
-                    row.lifecycle_status = "waiting_approval" if plan.regulated else "assigned"
+                    if row.lifecycle_status != "waiting_pod":
+                        row.lifecycle_status = "waiting_approval" if plan.regulated else "assigned"
                     row.status = "waiting" if plan.regulated else row.status
                     if row.current_task_id is None:
                         first = next((t for t in tasks_payload if t["assigned_to"] == row.id), None)
@@ -309,6 +309,25 @@ class GoalService:
                             row.current_task_id = first["task_id"]
             db.commit()
 
+        for agent in agents_payload:
+            own = [t for t in tasks_payload if t["assigned_to"] == agent["employee_id"]]
+            markdown_memory.append_agent(
+                agent["employee_id"], "تعيين مهام الهدف",
+                f"- الهدف: {plan.title} (`{goal_id}`)\n"
+                + "\n".join(f"- [{t['status']}] {t['title']} (`{t['task_id']}`)" for t in own)
+                + ("\n- مهنة منظمة: لا تنفيذ قبل موافقة مختص مرخص." if plan.regulated else ""),
+                name=agent["name"], title=agent["title"], role_key=agent["role_key"],
+            )
+        markdown_memory.append_company(
+            f"هدف جديد — {plan.title}",
+            f"- الطلب: {prompt}\n- الهدف: `{goal_id}` "
+            f"({'بانتظار موافقة' if plan.regulated else 'نشط'})\n"
+            + "\n".join(
+                f"- {a['name']} ({a['title']}) — {a.get('pod_label') or 'قائمة انتظار'} — "
+                f"ذاكرة: `employees/{a['employee_id']}/MEMORY.md`"
+                for a in agents_payload)
+            + "\n- المهام: " + "؛ ".join(t["title"] for t in tasks_payload),
+        )
         for agent in agents_payload:
             if agent["created"]:
                 await self.company.publish(event(
