@@ -51,12 +51,17 @@ def ensure_schema() -> None:
             "archived": "BOOLEAN NOT NULL DEFAULT 0",
             "is_manager": "BOOLEAN NOT NULL DEFAULT 0",
             "office_type": "VARCHAR(24) NOT NULL DEFAULT 'shared'",
+            "origin": "VARCHAR(24) NOT NULL DEFAULT 'seed'",
+            "role_key": "VARCHAR(80) NOT NULL DEFAULT ''",
+            "lifecycle_status": "VARCHAR(32) NOT NULL DEFAULT 'idle'",
+            "goal_id": "VARCHAR(40)",
         },
         "tasks": {
             "pending_action": "TEXT NOT NULL DEFAULT ''",
             "scheduled_at": "DATETIME",
             "workflow_run_id": "VARCHAR(40)",
             "workflow_step_key": "VARCHAR(80)",
+            "goal_id": "VARCHAR(40)",
         },
         "meetings": {
             "agenda": "TEXT NOT NULL DEFAULT ''",
