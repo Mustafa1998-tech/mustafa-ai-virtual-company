@@ -16,9 +16,24 @@ interface LabelEntry {
   element: HTMLButtonElement;
   name: HTMLElement;
   role: HTMLElement;
+  status: HTMLElement;
   dot: HTMLElement;
   offset: [number, number];
 }
+
+export type CameraPreset = "overview" | "ceo" | "development" | "meeting" | "pods";
+export type LightingMode = "day" | "night";
+
+const STATUS_LABELS: Record<string, string> = {
+  online: "يعمل",
+  thinking: "يفكر",
+  talking: "يتحدث",
+  meeting: "في اجتماع",
+  waiting: "بانتظار موافقة",
+  break: "استراحة",
+  error: "يحتاج انتباه",
+  offline: "غير متصل",
+};
 
 const OWNER_LABEL = {
   name: "المدير التنفيذي",
@@ -95,6 +110,16 @@ export class OfficeScene {
   private scale = 1;
   private frame = 0;
   private orbitMode = false;
+  private lights: {
+    hemisphere: THREE.HemisphereLight;
+    ambient: THREE.AmbientLight;
+    key: THREE.DirectionalLight;
+    fill: THREE.DirectionalLight;
+    rim: THREE.DirectionalLight;
+  } | null = null;
+  private lighting: LightingMode = "day";
+  private frameTimeEma = 16;
+  private qualityCooldown = 0;
   private orbitPending = false;
   private readonly orbitTarget = new THREE.Vector3(0.3, 1.0, 0.0);
   private disposeFns: Array<() => void> = [];
@@ -114,9 +139,10 @@ export class OfficeScene {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.7));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.84;
+    this.renderer.toneMappingExposure = 1.02;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.scene.fog = new THREE.Fog(0x101a22, 34, 78);
 
     const params = new URLSearchParams(window.location.search);
     const num = (key: string, fallback: number): number => {
@@ -124,10 +150,10 @@ export class OfficeScene {
       const value = raw === null ? Number.NaN : Number(raw);
       return Number.isFinite(value) ? value : fallback;
     };
-    this.homePosition.set(num("cx", 0.3), num("cy", 3.6), num("cz", 11.0));
-    this.homeTarget.set(num("tx", 0.3), num("ty", 1.0), num("tz", -1.0));
+    this.homePosition.set(num("cx", 1.8), num("cy", 9.4), num("cz", 18.6));
+    this.homeTarget.set(num("tx", 1.6), num("ty", 0.7), num("tz", -0.6));
 
-    this.camera = new THREE.PerspectiveCamera(num("fov", 50), 1, 0.1, 90);
+    this.camera = new THREE.PerspectiveCamera(num("fov", 46), 1, 0.1, 90);
     this.camera.position.copy(this.homePosition);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.copy(this.homeTarget);
@@ -147,6 +173,8 @@ export class OfficeScene {
     this.avatars = new AvatarManager(this.scene, this.refs);
     this.setupEnvironment();
     this.addLights();
+    const hour = new Date().getHours();
+    this.setLighting(hour >= 6 && hour < 18 ? "day" : "night");
     this.addOwnerLabel();
     this.bindEvents();
     this.resize();
@@ -171,6 +199,7 @@ export class OfficeScene {
     key.position.set(-7.5, 14.5, 8.5);
     key.castShadow = true;
     key.shadow.mapSize.set(2048, 2048);
+    key.shadow.radius = 4;
     key.shadow.camera.left = -16;
     key.shadow.camera.right = 16;
     key.shadow.camera.top = 14;
@@ -188,6 +217,70 @@ export class OfficeScene {
     const rim = new THREE.DirectionalLight(0xffffff, 0.24);
     rim.position.set(0, 5, -9);
     this.scene.add(rim);
+    this.lights = { hemisphere, ambient, key, fill, rim };
+  }
+
+  /** Day/night office lighting. Initial mode follows the local clock. */
+  setLighting(mode: LightingMode): LightingMode {
+    this.lighting = mode;
+    if (!this.lights) return mode;
+    const { hemisphere, ambient, key, fill, rim } = this.lights;
+    if (mode === "night") {
+      hemisphere.intensity = 0.34;
+      hemisphere.color.set(0x8fb4e8);
+      ambient.intensity = 0.12;
+      key.intensity = 0.55;
+      key.color.set(0xbcd4ff);
+      fill.intensity = 0.22;
+      rim.intensity = 0.4;
+      this.renderer.toneMappingExposure = 0.72;
+      this.scene.environmentIntensity = 0.2;
+    } else {
+      hemisphere.intensity = 0.82;
+      hemisphere.color.set(0xf4f8ff);
+      ambient.intensity = 0.24;
+      key.intensity = 1.65;
+      key.color.set(0xffedcd);
+      fill.intensity = 0.42;
+      rim.intensity = 0.24;
+      this.renderer.toneMappingExposure = 1.02;
+      this.scene.environmentIntensity = 0.38;
+    }
+    document.body.dataset.lighting = mode;
+    return mode;
+  }
+
+  toggleLighting(): LightingMode {
+    return this.setLighting(this.lighting === "day" ? "night" : "day");
+  }
+
+  getLighting(): LightingMode {
+    return this.lighting;
+  }
+
+  /** Named camera viewpoints for demos and executive walkthroughs. */
+  goToPreset(preset: CameraPreset): void {
+    this.leaveOrbit();
+    if (preset === "overview") {
+      this.tweenCamera(this.homePosition, this.homeTarget);
+      return;
+    }
+    if (preset === "ceo") {
+      this.focus("owner");
+      return;
+    }
+    if (preset === "meeting") {
+      this.focus("meeting");
+      return;
+    }
+    if (preset === "pods") {
+      const target = new THREE.Vector3(0, 0.8, 5.6);
+      this.tweenCamera(new THREE.Vector3(0, 6.2, 16.8), target);
+      return;
+    }
+    // Development floor: midpoint between developer and QA desks.
+    const target = new THREE.Vector3(-0.5, 1.0, 3.0);
+    this.tweenCamera(new THREE.Vector3(-0.5, 4.4, 10.6), target);
   }
 
   private addOwnerLabel(): void {
@@ -209,7 +302,10 @@ export class OfficeScene {
     const roleElement = document.createElement("span");
     roleElement.className = "agent-role";
     roleElement.textContent = role;
-    content.append(nameElement, roleElement);
+    const statusElement = document.createElement("span");
+    statusElement.className = "agent-status";
+    statusElement.textContent = STATUS_LABELS.online;
+    content.append(nameElement, roleElement, statusElement);
     element.append(dot, content);
     element.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -220,6 +316,7 @@ export class OfficeScene {
       element,
       name: nameElement,
       role: roleElement,
+      status: statusElement,
       dot,
       offset: LABEL_OFFSETS[id] ?? [0, 0],
     };
@@ -236,13 +333,31 @@ export class OfficeScene {
   applySnapshot(snapshot: Snapshot): void {
     for (const employee of snapshot.employees) {
       if (employee.archived) continue;
-      if (!this.refs.seats[employee.id] && employee.provisioning_status === "ready") {
+      if (employee.pod_status === "assigned") {
+        // Seat inside the prebuilt glass pod; no duplicate workstation.
+        this.refs.seats[employee.id] = {
+          position: new THREE.Vector3(employee.desk.x, 0, employee.desk.z - 0.84),
+          facing: 0,
+        };
+        this.refs.focusPoints[employee.id] =
+          new THREE.Vector3(employee.desk.x, 1.1, employee.desk.z);
+      } else if (employee.pod_status === "queued") {
+        this.refs.seats[employee.id] = {
+          position: new THREE.Vector3(employee.desk.x, 0, employee.desk.z),
+          facing: Math.PI,
+        };
+        this.refs.focusPoints[employee.id] =
+          new THREE.Vector3(employee.desk.x, 1.1, employee.desk.z);
+      } else if (!this.refs.seats[employee.id] && employee.provisioning_status === "ready"
+                 && employee.origin !== "dynamic") {
         addDynamicWorkstation(this.refs, employee.id, employee.desk.x, employee.desk.z, employee.facing, employee.office_type === "private");
       }
     }
     this.avatars.applySnapshot(snapshot);
     for (const employee of snapshot.employees) {
-      if (employee.archived) {
+      if (employee.archived
+          || (employee.origin === "dynamic" && employee.pod_status === "none"
+              && employee.location === "archive")) {
         this.labels.get(employee.id)?.element.remove();
         this.labels.delete(employee.id);
         continue;
@@ -252,12 +367,27 @@ export class OfficeScene {
         entry = this.createLabel(employee.id, employee.name, `(${employee.title_en})`, false);
       }
       entry.name.textContent = employee.name;
-      entry.role.textContent = `(${employee.title_en})`;
-      entry.element.dataset.status = statusTone(effectiveVisualState(employee), employee.online);
+      entry.role.textContent = employee.pod_label
+        ? employee.pod_label
+        : employee.pod_status === "queued"
+          ? "انتظار مكتب"
+          : `(${employee.title_en})`;
+      entry.element.style.setProperty("--pod-color", employee.pod_color ?? "#2fbf71");
+      const tone = statusTone(effectiveVisualState(employee), employee.online);
+      entry.element.dataset.status = tone;
+      entry.status.textContent = employee.lifecycle_status === "waiting_approval"
+        ? "بانتظار موافقة"
+        : employee.pod_status === "queued"
+          ? "قائمة انتظار المكاتب"
+          : STATUS_LABELS[tone] ?? tone;
       entry.element.classList.toggle("is-offline", !employee.online);
       entry.element.title = `${employee.title} — ${employee.model}`;
     }
-    if (this.avatars.owner) this.labels.get("owner")!.element.dataset.status = "online";
+    if (this.avatars.owner) {
+      const owner = this.labels.get("owner")!;
+      owner.element.dataset.status = "online";
+      owner.status.textContent = "القيادة";
+    }
   }
 
   flash(id: string, mode: AvatarMode, seconds = 3.5): void {
@@ -455,7 +585,23 @@ export class OfficeScene {
   }
 
   private tick(): void {
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    const rawDt = this.clock.getDelta();
+    const dt = Math.min(rawDt, 0.05);
+    // Adaptive quality: trade pixel ratio for a stable frame rate on
+    // weaker GPUs instead of letting the whole office stutter.
+    if (rawDt > 0 && rawDt < 0.25) {
+      this.frameTimeEma = this.frameTimeEma * 0.95 + rawDt * 1000 * 0.05;
+      if (--this.qualityCooldown <= 0) {
+        this.qualityCooldown = 180;
+        const current = this.renderer.getPixelRatio();
+        const ceiling = Math.min(window.devicePixelRatio || 1, 1.7);
+        if (this.frameTimeEma > 26 && current > 0.75) {
+          this.renderer.setPixelRatio(Math.max(0.75, current - 0.25));
+        } else if (this.frameTimeEma < 13 && current < ceiling) {
+          this.renderer.setPixelRatio(Math.min(ceiling, current + 0.25));
+        }
+      }
+    }
     // When the tab is hidden there is nothing to show; skip all character and
     // camera work so a backgrounded office does not burn CPU/GPU.
     if (document.visibilityState === "hidden") {

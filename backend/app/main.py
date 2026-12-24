@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -12,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router
 from app.audio.api import router as audio_router
 from app.config import CORS_ORIGINS, FRONTEND_DIR
+from app.security import auth_enabled, authorize, rate_limit_per_minute, rate_limiter
 from app.services.company import company
 
 logging.basicConfig(
@@ -24,6 +27,11 @@ logger = logging.getLogger("mustafa.company")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info("Starting Mustafa AI Virtual Company (local-only)")
+    if not auth_enabled():
+        logger.warning(
+            "ENTERPRISE_API_KEYS is not set: API authentication is DISABLED "
+            "(local development mode). Configure API keys before any shared deployment."
+        )
     await company.init()
     yield
     await company.shutdown()
@@ -43,6 +51,60 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; font-src 'self' data:; "
+        "connect-src 'self' ws: wss: blob: data:; media-src 'self' blob: data:; "
+        "worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'"
+    ),
+}
+
+
+@app.middleware("http")
+async def enterprise_guard(request: Request, call_next):
+    """Request ID + timing + security headers + API-key auth + rate limiting."""
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    started = time.perf_counter()
+    path = request.url.path
+
+    def finish(response):
+        response.headers.update(SECURITY_HEADERS)
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Response-Time-Ms"] = f"{(time.perf_counter() - started) * 1000:.1f}"
+        return response
+
+    if path.startswith("/api/") and path not in {"/api/health", "/api/ready"}:
+        limit = rate_limit_per_minute()
+        client = request.client.host if request.client else "unknown"
+        if not rate_limiter.allow(f"{client}:{limit}", limit):
+            return finish(JSONResponse(
+                {"detail": "تم تجاوز حد الطلبات، حاول بعد قليل", "request_id": request_id},
+                status_code=429, headers={"Retry-After": "60"},
+            ))
+        candidate = request.headers.get("x-api-key")
+        if not candidate:
+            auth = request.headers.get("authorization", "")
+            candidate = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        allowed, role, status = authorize(request.method, path, candidate)
+        if not allowed:
+            detail = "مفتاح API مطلوب أو غير صالح" if status == 401 else "صلاحية غير كافية لهذا الإجراء"
+            return finish(JSONResponse(
+                {"detail": detail, "request_id": request_id}, status_code=status,
+            ))
+        request.state.api_role = role
+
+    response = await call_next(request)
+    logger.info("%s %s -> %s (%.1fms) rid=%s", request.method, path,
+                response.status_code, (time.perf_counter() - started) * 1000, request_id)
+    return finish(response)
+
 
 app.include_router(router)
 app.include_router(audio_router)

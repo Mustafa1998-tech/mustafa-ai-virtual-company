@@ -41,7 +41,7 @@ export interface OfficeMaterials {
 
 export function createMaterials(): OfficeMaterials {
   const floorMap = makeFloorTexture();
-  floorMap.anisotropy = 8;
+  floorMap.anisotropy = 16;
   const fabricMap = makeFabricTexture();
   const woodMap = makeWoodTexture("oak");
   const walnutMap = makeWoodTexture("walnut");
@@ -51,9 +51,9 @@ export function createMaterials(): OfficeMaterials {
     floor: new THREE.MeshStandardMaterial({
       map: floorMap,
       color: 0x8b847a,
-      roughness: 0.4,
-      metalness: 0.14,
-      envMapIntensity: 0.7,
+      roughness: 0.27,
+      metalness: 0.05,
+      envMapIntensity: 1.05,
     }),
     wall: new THREE.MeshStandardMaterial({ color: 0xd4cec4, roughness: 0.94, metalness: 0.0 }),
     wallWarm: new THREE.MeshStandardMaterial({ color: 0xc4bcaf, roughness: 0.92 }),
@@ -65,7 +65,7 @@ export function createMaterials(): OfficeMaterials {
       emissive: 0x3c372f,
       emissiveIntensity: 0.55,
     }),
-    marble: new THREE.MeshStandardMaterial({ map: marbleMap, color: 0xffffff, roughness: 0.48, metalness: 0.04 }),
+    marble: new THREE.MeshStandardMaterial({ map: marbleMap, color: 0xffffff, roughness: 0.22, metalness: 0.02, envMapIntensity: 1.1 }),
     wood: new THREE.MeshStandardMaterial({ map: woodMap, color: 0xffffff, roughness: 0.5, metalness: 0.03 }),
     woodDark: new THREE.MeshStandardMaterial({ map: walnutMap, color: 0xffffff, roughness: 0.55, metalness: 0.02 }),
     black: new THREE.MeshStandardMaterial({ color: 0x1d2329, roughness: 0.56, metalness: 0.3 }),
@@ -94,7 +94,7 @@ export function createMaterials(): OfficeMaterials {
     }),
     fabric: new THREE.MeshStandardMaterial({ map: fabricMap, color: 0x9aa2a8, roughness: 0.92 }),
     fabricLight: new THREE.MeshStandardMaterial({ map: fabricMap, color: 0xd9d4c8, roughness: 0.94 }),
-    leather: new THREE.MeshStandardMaterial({ color: 0x252a2f, roughness: 0.5, metalness: 0.08 }),
+    leather: new THREE.MeshStandardMaterial({ color: 0x252a2f, roughness: 0.38, metalness: 0.05, envMapIntensity: 0.9 }),
     green: new THREE.MeshStandardMaterial({ color: 0x23a35b, roughness: 0.42, metalness: 0.12 }),
     greenDark: new THREE.MeshStandardMaterial({ color: 0x146c3e, roughness: 0.5, metalness: 0.1 }),
     plant: new THREE.MeshStandardMaterial({ color: 0x2e6b3c, roughness: 0.72, side: THREE.DoubleSide }),

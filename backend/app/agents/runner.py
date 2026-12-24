@@ -28,6 +28,7 @@ from app.config import (
 from app.database.db import SessionLocal
 from app.database.models import Employee, Message, Presentation, Task, ToolExecution, utcnow
 from app.events.bus import event
+from app.services.markdown_memory import markdown_memory
 from app.services.ollama import OllamaError, ollama
 from app.services.permissions import PermissionEngine
 from app.tools import workspace
@@ -374,6 +375,15 @@ class AgentRunner:
                 )
         except Exception:  # retrieval must never block execution
             logger.debug("memory recall skipped", exc_info=True)
+        try:
+            md_summary = markdown_memory.summary_for_prompt(employee.id)
+            if md_summary:
+                context_block = (
+                    f"{context_block}\n\nذاكرة الوكيل الدائمة (MEMORY.md — أهداف ومهام ودروس سابقة):\n"
+                    f"{md_summary}"
+                )
+        except Exception:
+            logger.debug("markdown memory recall skipped", exc_info=True)
         system = build_system_prompt(
             employee,
             allowed=profile.allowed,
@@ -425,6 +435,14 @@ class AgentRunner:
             if not task or not employee:
                 return
             if task.status != "queued":
+                return
+            # Respect CEO pause before any state change: a paused company
+            # must not mark tasks running/failed (e.g. missing model).
+            await self._wait_if_paused(task)
+            if self.company.stopped:
+                return
+            task, employee = self._load(task_id)
+            if not task or not employee or task.status != "queued":
                 return
             if not employee.online:
                 await self._fail(task, "الموظف غير متصل؛ لم تُنفَّذ المهمة")
@@ -1488,7 +1506,7 @@ class AgentRunner:
             task = db.get(Task, task_id)
             if not task:
                 return False
-            if task.status not in {"queued", "running", "awaiting_approval"}:
+            if task.status not in {"queued", "running", "awaiting_approval", "blocked", "scheduled"}:
                 return False
             task.status = "cancelled"
             task.error = "أُلغيت المهمة بقرار المدير التنفيذي"

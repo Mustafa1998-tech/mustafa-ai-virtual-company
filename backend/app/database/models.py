@@ -44,6 +44,13 @@ class Employee(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     workspace_path: Mapped[str] = mapped_column(String(300), default="")
     provisioning_status: Mapped[str] = mapped_column(String(32), default="seeded", index=True)
+    # Dynamic Agent Factory: seed employees are a demo, generated agents carry
+    # their origin/role/lifecycle so the roster is data, not hard-coded truth.
+    origin: Mapped[str] = mapped_column(String(24), default="seed", index=True)  # seed|dynamic|manual
+    role_key: Mapped[str] = mapped_column(String(80), default="", index=True)
+    lifecycle_status: Mapped[str] = mapped_column(String(32), default="idle", index=True)
+    # created|assigned|working|waiting_approval|completed|idle|archived
+    goal_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_manager: Mapped[bool] = mapped_column(Boolean, default=False)
     office_type: Mapped[str] = mapped_column(String(24), default="shared")
@@ -69,6 +76,7 @@ class Task(Base):
     pending_action: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[int] = mapped_column(Integer, default=0)
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    goal_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     workflow_run_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     workflow_step_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -211,6 +219,12 @@ class Workstation(Base):
     rotation: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(24), default="available", index=True)
     employee_id: Mapped[str | None] = mapped_column(String(40), ForeignKey("employees.id"), nullable=True, unique=True)
+    # Temporary agent pods reuse the workstation table: kind="pod" rows are
+    # allocated for one goal and released when the agent's work ends.
+    kind: Mapped[str] = mapped_column(String(24), default="desk", index=True)
+    label: Mapped[str] = mapped_column(String(40), default="")
+    color: Mapped[str] = mapped_column(String(16), default="")
+    goal_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
 
 
 class EmployeePermission(Base):
@@ -387,3 +401,45 @@ class MemoryEntry(Base):
     embedding_model: Mapped[str] = mapped_column(String(120), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
+
+
+class Goal(Base):
+    """A natural-language goal decomposed into generated agents and tasks."""
+
+    __tablename__ = "goals"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("goal"))
+    title: Mapped[str] = mapped_column(String(240))
+    prompt: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32), default="active", index=True)
+    # active|awaiting_approval|completed|failed|cancelled
+    regulated: Mapped[bool] = mapped_column(Boolean, default=False)
+    planner: Mapped[str] = mapped_column(String(24), default="heuristic")
+    plan: Mapped[str] = mapped_column(Text, default="{}")  # JSON GoalPlan
+    created_by: Mapped[str] = mapped_column(String(40), default="ceo")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class BrowserSession(Base):
+    """Isolated browser session per tenant/user on the local server."""
+
+    __tablename__ = "browser_sessions"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: new_id("browser"))
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    agent_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    goal_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
+    # queued|running|stopped|error
+    runtime: Mapped[str] = mapped_column(String(32), default="simulated")
+    profile_path: Mapped[str] = mapped_column(String(500), default="")
+    current_url: Mapped[str] = mapped_column(String(1000), default="")
+    tabs: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{url,title}]
+    idle_timeout_seconds: Mapped[int] = mapped_column(Integer, default=900)
+    max_tabs: Mapped[int] = mapped_column(Integer, default=8)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

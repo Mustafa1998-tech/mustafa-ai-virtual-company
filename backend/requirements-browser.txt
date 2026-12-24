@@ -1,0 +1,3 @@
+# Optional: real isolated Chromium on the local server.
+# Install: pip install -r requirements-browser.txt && playwright install chromium
+playwright>=1.44

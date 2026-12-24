@@ -38,7 +38,7 @@ class OllamaClient:
         for attempt in range(OLLAMA_MAX_RETRIES + 1):
             try:
                 timeout = httpx.Timeout(OLLAMA_TIMEOUT_SECONDS, connect=6.0)
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
                     response = await client.request(method, url, **kwargs)
                     response.raise_for_status()
                     return response.json()

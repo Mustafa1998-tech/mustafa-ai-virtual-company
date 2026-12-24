@@ -26,6 +26,27 @@ interface ManagedAvatar {
 
 const AVATAR_KEYS = new Set(["businesswoman", "businessman", "man", "woman"]);
 
+// Distinct wardrobe tints per generated profession so a sales agent, a
+// radiologist and a teacher read differently at a glance in the 3D office.
+const ROLE_TINTS: Record<string, number> = {
+  radiologist: 0xe8f4f2,
+  doctor: 0xe8f4f2,
+  "imaging-coordinator": 0x9fd8d2,
+  "sales-agent": 0x2fbf71,
+  "market-researcher": 0x4aa8ff,
+  copywriter: 0xffb84d,
+  lawyer: 0x5b4a8a,
+  teacher: 0xff8a5c,
+  engineer: 0x3d7ea6,
+  analyst: 0x7c5cff,
+};
+const TINT_PALETTE = [0x2fbf71, 0x4aa8ff, 0xffb84d, 0xff8a5c, 0x7c5cff, 0x38c6c6, 0xe85d8a];
+
+function tintFor(employee: Employee): number {
+  const role = employee.role_key ?? "";
+  return ROLE_TINTS[role] ?? TINT_PALETTE[hashIndex(employee.id, TINT_PALETTE.length)];
+}
+
 function hashIndex(value: string, length: number): number {
   if (length <= 0) return 0;
   let hash = 0;
@@ -137,6 +158,13 @@ export class AvatarManager {
   applySnapshot(snapshot: Snapshot): void {
     if (!this.ready) return;
     for (const employee of snapshot.employees) {
+      const released = employee.archived
+        || (employee.origin === "dynamic" && employee.pod_status === "none"
+            && employee.location === "archive");
+      if (released) {
+        this.managed.get(employee.id)?.avatar.setVisible(false);
+        continue;
+      }
       const home = seatForEmployee(this.refs, employee);
       let managed = this.managed.get(employee.id);
       if (managed) {
@@ -149,7 +177,7 @@ export class AvatarManager {
         // Deterministic per-employee phase and tempo: two colleagues with the
         // same seat never breathe or type on the same beat.
         const seed = hashIndex(employee.id, 1000);
-        const instance = new HumanAvatar(source, key, undefined, {
+        const instance = new HumanAvatar(source, key, tintFor(employee), {
           phase: (seed % 628) / 100,
           tempo: 0.9 + ((seed >> 3) % 17) / 100,
         });
