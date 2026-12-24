@@ -52,6 +52,10 @@ export interface Employee {
   archived?: boolean;
   is_manager?: boolean;
   office_type?: "shared" | "private" | string;
+  origin?: "seed" | "dynamic" | "manual" | string;
+  role_key?: string;
+  lifecycle_status?: string;
+  goal_id?: string | null;
 }
 
 export interface Task {
