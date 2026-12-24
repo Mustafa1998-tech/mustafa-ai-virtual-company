@@ -28,6 +28,7 @@ from app.config import (
 from app.database.db import SessionLocal
 from app.database.models import Employee, Message, Presentation, Task, ToolExecution, utcnow
 from app.events.bus import event
+from app.services.markdown_memory import markdown_memory
 from app.services.ollama import OllamaError, ollama
 from app.services.permissions import PermissionEngine
 from app.tools import workspace
@@ -374,6 +375,15 @@ class AgentRunner:
                 )
         except Exception:  # retrieval must never block execution
             logger.debug("memory recall skipped", exc_info=True)
+        try:
+            md_summary = markdown_memory.summary_for_prompt(employee.id)
+            if md_summary:
+                context_block = (
+                    f"{context_block}\n\nذاكرة الوكيل الدائمة (MEMORY.md — أهداف ومهام ودروس سابقة):\n"
+                    f"{md_summary}"
+                )
+        except Exception:
+            logger.debug("markdown memory recall skipped", exc_info=True)
         system = build_system_prompt(
             employee,
             allowed=profile.allowed,
