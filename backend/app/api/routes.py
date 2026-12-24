@@ -9,9 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, text
 
 from app.agents.tooling import (
     TOOL_CATALOG,
@@ -21,7 +21,8 @@ from app.agents.tooling import (
     resolve_assignee,
     tools_for_employee,
 )
-from app.config import DATABASE_URL, WORKSPACE_DIR
+from app.config import DATABASE_URL, OLLAMA_BASE_URL, WORKSPACE_DIR
+from app.security import auth_enabled, role_for_key
 from app.database.db import SessionLocal
 from app.database.models import (
     Activity,
@@ -72,8 +73,14 @@ from app.models.schemas import (
     WorkflowCancel,
     WorkflowCreate,
     WorkflowRunCreate,
+    GoalCreate,
+    BrowserAction,
+    BrowserOpenUrl,
+    BrowserSessionCreate,
 )
 from app.services.company import company
+from app.services.goals import GoalError, GoalService
+from app.services.browser_runtime import BrowserError, BrowserRuntimeManager
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
 from app.services.ollama import OllamaError
@@ -85,6 +92,124 @@ from app.workflows.engine import WorkflowError
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
+
+
+# --------------------------------------------------------------------- goals
+@router.post("/goals", status_code=201)
+async def create_goal(body: GoalCreate) -> dict[str, Any]:
+    """Goal -> generated/reused agents -> delegated tasks (automatic assignment)."""
+    try:
+        return await GoalService(company).create_goal(
+            body.prompt,
+            approve_over_limit=body.approve_over_limit,
+            auto_execute=body.auto_execute,
+        )
+    except GoalError as exc:
+        raise HTTPException(
+            409 if exc.needs_approval else 400,
+            {"message": str(exc), "needs_approval": exc.needs_approval},
+        ) from exc
+
+
+@router.get("/goals")
+async def list_goals(limit: int = 30) -> list[dict[str, Any]]:
+    return GoalService(company).list_goals(limit=max(1, min(limit, 100)))
+
+
+# ------------------------------------------------- isolated local browser
+def _browser_identity(request: Request) -> tuple[str, str, bool]:
+    tenant = request.headers.get("x-tenant-id", "local")
+    user = request.headers.get("x-user-id", "default")
+    admin = getattr(request.state, "api_role", "") == "admin"
+    return tenant, user, admin
+
+
+def _browser_error(exc: BrowserError) -> HTTPException:
+    return HTTPException(exc.status, {"message": str(exc), "needs_approval": exc.needs_approval})
+
+
+@router.get("/browser/health")
+async def browser_health() -> dict[str, Any]:
+    return BrowserRuntimeManager(company).health()
+
+
+@router.post("/browser/sessions", status_code=201)
+async def create_browser_session(body: BrowserSessionCreate, request: Request) -> dict[str, Any]:
+    tenant, user, _ = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).create_session(
+            tenant_id=tenant, user_id=user, agent_id=body.agent_id,
+            goal_id=body.goal_id, task_id=body.task_id,
+        )
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.get("/browser/sessions")
+async def list_browser_sessions(request: Request) -> list[dict[str, Any]]:
+    tenant, user, admin = _browser_identity(request)
+    return BrowserRuntimeManager(company).list_sessions(tenant_id=tenant, user_id=user, admin=admin)
+
+
+@router.get("/browser/sessions/{session_id}")
+async def get_browser_session(session_id: str, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return BrowserRuntimeManager(company).get_session(
+            session_id, tenant_id=tenant, user_id=user, admin=admin)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.post("/browser/sessions/{session_id}/open")
+async def open_browser_url(session_id: str, body: BrowserOpenUrl, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).open_url(
+            session_id, body.url, tenant_id=tenant, user_id=user, admin=admin, new_tab=body.new_tab)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.post("/browser/sessions/{session_id}/actions")
+async def browser_action(session_id: str, body: BrowserAction, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).action(
+            session_id, body.action, tenant_id=tenant, user_id=user, admin=admin,
+            approved=body.approved, secret_ref=body.secret_ref)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.post("/browser/sessions/{session_id}/screenshot")
+async def browser_screenshot(session_id: str, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).screenshot(
+            session_id, tenant_id=tenant, user_id=user, admin=admin)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.post("/browser/sessions/{session_id}/stop")
+async def stop_browser_session(session_id: str, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).stop(
+            session_id, tenant_id=tenant, user_id=user, admin=admin)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
+
+
+@router.post("/browser/sessions/{session_id}/resume")
+async def resume_browser_session(session_id: str, request: Request) -> dict[str, Any]:
+    tenant, user, admin = _browser_identity(request)
+    try:
+        return await BrowserRuntimeManager(company).resume(
+            session_id, tenant_id=tenant, user_id=user, admin=admin)
+    except BrowserError as exc:
+        raise _browser_error(exc) from exc
 
 
 @router.post("/orchestration/plans", status_code=201)
@@ -415,6 +540,115 @@ async def health() -> dict[str, Any]:
         "stopped": company.stopped,
         "max_concurrency": company.setting("max_concurrency", 2),
         "settings": company.get_settings(),
+        "auth": {
+            "enabled": auth_enabled(),
+            "mode": "api-keys" if auth_enabled() else "local-dev-open",
+            "warning": None if auth_enabled() else "ENTERPRISE_API_KEYS غير مضبوط: المصادقة معطلة (وضع تطوير محلي فقط)",
+        },
+    }
+
+
+@router.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness probe: database must answer; Ollama may be degraded.
+
+    The office UI and stored data remain useful while Ollama restarts, so a
+    missing Ollama reports ``degraded`` instead of failing readiness.
+    """
+    db_ok, db_error = True, None
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+    except Exception as exc:  # pragma: no cover - exercised only on DB failure
+        db_ok, db_error = False, str(exc)
+    ollama_ok = False
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0), trust_env=False) as client:
+            response = await client.get(f"{OLLAMA_BASE_URL}/api/version")
+            ollama_ok = response.status_code == 200
+    except Exception:
+        ollama_ok = False
+    status = "ready" if db_ok and ollama_ok else ("degraded" if db_ok else "not_ready")
+    return JSONResponse(
+        {
+            "status": status,
+            "database": {"ok": db_ok, "error": db_error},
+            "ollama": {"ok": ollama_ok, "base_url": OLLAMA_BASE_URL},
+            "auth_enabled": auth_enabled(),
+        },
+        status_code=200 if db_ok else 503,
+    )
+
+
+@router.get("/metrics")
+async def metrics() -> dict[str, Any]:
+    """Enterprise KPIs computed from real stored data (no synthetic numbers)."""
+    with SessionLocal() as db:
+        by_status = {
+            status: count
+            for status, count in db.execute(
+                select(Task.status, func.count(Task.id)).group_by(Task.status)
+            ).all()
+        }
+        completed = by_status.get("completed", 0)
+        failed = by_status.get("failed", 0)
+        finished = completed + failed
+        durations = [
+            (t.completed_at - t.started_at).total_seconds()
+            for t in db.scalars(
+                select(Task).where(
+                    Task.status == "completed",
+                    Task.started_at.is_not(None),
+                    Task.completed_at.is_not(None),
+                )
+            ).all()
+            if t.completed_at and t.started_at and t.completed_at >= t.started_at
+        ]
+        tool_by_status = {
+            status: count
+            for status, count in db.execute(
+                select(ToolExecution.status, func.count(ToolExecution.id)).group_by(ToolExecution.status)
+            ).all()
+        }
+        employees_total = db.scalar(
+            select(func.count(Employee.id)).where(Employee.archived.is_(False))
+        ) or 0
+        employees_online = db.scalar(
+            select(func.count(Employee.id)).where(
+                Employee.archived.is_(False), Employee.online.is_(True)
+            )
+        ) or 0
+        employees_working = db.scalar(
+            select(func.count(Employee.id)).where(
+                Employee.archived.is_(False),
+                Employee.online.is_(True),
+                Employee.current_task_id.is_not(None),
+            )
+        ) or 0
+    tool_total = sum(tool_by_status.values())
+    tool_errors = sum(c for st, c in tool_by_status.items() if st not in {"ok", "pending_approval"})
+    return {
+        "generated_at": utcnow().isoformat(),
+        "tasks": {
+            "total": sum(by_status.values()),
+            "by_status": by_status,
+            "success_rate": round(completed / finished, 4) if finished else None,
+            "pending_approvals": by_status.get("awaiting_approval", 0),
+            "avg_completion_seconds": round(sum(durations) / len(durations), 1) if durations else None,
+            "completed_with_timing": len(durations),
+        },
+        "employees": {
+            "total": employees_total,
+            "online": employees_online,
+            "working": employees_working,
+        },
+        "tool_executions": {
+            "total": tool_total,
+            "by_status": tool_by_status,
+            "error_rate": round(tool_errors / tool_total, 4) if tool_total else None,
+        },
     }
 
 
@@ -1826,6 +2060,14 @@ def _result_payload_for_dto(task: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------------- websocket
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    if auth_enabled():
+        candidate = (
+            websocket.headers.get("x-api-key")
+            or websocket.query_params.get("api_key")
+        )
+        if role_for_key(candidate) is None:
+            await websocket.close(code=4401)
+            return
     await hub.connect(websocket)
     try:
         await websocket.send_json({"type": "snapshot", "data": await company.snapshot()})
