@@ -84,7 +84,9 @@ from app.services.browser_runtime import BrowserError, BrowserRuntimeManager
 from app.services.employee_factory import EmployeeFactory, ProvisioningError
 from app.services.office_manager import OfficeCapacityError
 from app.services.ollama import OllamaError
+from app.services.markdown_memory import markdown_memory
 from app.services.memory import MemoryError
+from app.services.pods import list_pods, release_pod
 from app.orchestration.orchestrator import OrchestrationError, Orchestrator
 from app.orchestration.scheduler import SchedulerError
 from app.workflows.engine import WorkflowError
@@ -114,6 +116,31 @@ async def create_goal(body: GoalCreate) -> dict[str, Any]:
 @router.get("/goals")
 async def list_goals(limit: int = 30) -> list[dict[str, Any]]:
     return GoalService(company).list_goals(limit=max(1, min(limit, 100)))
+
+
+@router.get("/pods")
+async def pods() -> list[dict[str, Any]]:
+    """Temporary agent pods: allocation, queue and release state."""
+    with SessionLocal() as db:
+        payload = list_pods(db)
+        db.commit()
+        return payload
+
+
+@router.get("/employees/{employee_id}/memory-md")
+async def employee_memory_md(employee_id: str) -> dict[str, Any]:
+    with SessionLocal() as db:
+        if not db.get(Employee, employee_id):
+            raise HTTPException(404, "الموظف غير موجود")
+    try:
+        return markdown_memory.read_agent(employee_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/company/memory-md")
+async def company_memory_md() -> dict[str, Any]:
+    return markdown_memory.read_company()
 
 
 # ------------------------------------------------- isolated local browser
@@ -913,15 +940,24 @@ async def archive_employee(employee_id: str) -> dict[str, Any]:
             raise HTTPException(404, "الموظف غير موجود")
         employee.archived = True
         employee.online = False
-        employee.status = "offline"
         employee.provisioning_status = "archived"
+        release_pod(db, employee, archive=True)
         workstation = (
             db.query(Workstation).filter(Workstation.employee_id == employee_id).one_or_none()
         )
         if workstation:
             workstation.employee_id = None
             workstation.status = "available"
+            workstation.goal_id = None
         db.commit()
+        markdown_memory.append_agent(
+            employee_id, "أرشفة الوكيل وتحرير المكتب",
+            "- أُرشف الوكيل وحُرّر مكتبه المؤقت.\n"
+            "- ملف MEMORY.md هذا باقٍ كاملاً للمهام القادمة.",
+            name=employee.name, title=employee.title, role_key=employee.role_key,
+        )
+        markdown_memory.append_company(
+            "أرشفة وكيل", f"- `{employee_id}` أُرشف وحُرّر مكتبه المؤقت؛ ذاكرته باقية.")
     await company.publish(
         event("employee.archived", employee_id=employee_id, message="تمت أرشفة الموظف وتحرير المكتب")
     )
