@@ -254,3 +254,29 @@ class PresentationAction(BaseModel):
     note: str = Field(default="", max_length=4000)
     decision: str | None = Field(default=None, pattern=r"^(approved|changes_requested|rejected|pending)$")
     slide_index: int | None = Field(default=None, ge=0, le=200)
+
+
+class GoalCreate(BaseModel):
+    """Natural-language goal: agents are generated/reused and tasks delegated."""
+
+    prompt: str = Field(min_length=3, max_length=4000)
+    approve_over_limit: bool = False
+    auto_execute: bool = True
+
+
+class BrowserSessionCreate(BaseModel):
+    agent_id: str | None = None
+    goal_id: str | None = None
+    task_id: str | None = None
+
+
+class BrowserOpenUrl(BaseModel):
+    url: str = Field(min_length=4, max_length=1000)
+    new_tab: bool = False
+
+
+class BrowserAction(BaseModel):
+    action: str = Field(min_length=2, max_length=40)
+    approved: bool = False
+    # Secret *reference* only (e.g. vault://...), never a raw password.
+    secret_ref: str = Field(default="", max_length=200)
