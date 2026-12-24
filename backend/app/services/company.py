@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -151,7 +152,11 @@ class Company:
         self._conversation_model_name = fast
         with SessionLocal() as db:
             existing = db.scalars(select(Employee)).all()
-            if not existing:
+            # Seed roster is an optional demo, never the source of truth:
+            # SEED_DEMO_EMPLOYEES=false starts with an empty office and every
+            # agent is generated from goals/prompts by the Dynamic Agent Factory.
+            seed_demo = os.getenv("SEED_DEMO_EMPLOYEES", "true").lower() not in {"0", "false", "no"}
+            if not existing and seed_demo:
                 for seed in EMPLOYEE_SEED:
                     employee = Employee(
                         id=seed["id"],
@@ -167,6 +172,9 @@ class Company:
                         online=True,
                         location="desk",
                         avatar_key=seed["avatar_key"],
+                        origin="seed",
+                        role_key=seed["id"],
+                        lifecycle_status="idle",
                         desk_x=seed["desk_x"],
                         desk_y=0.0,
                         desk_z=seed["desk_z"],
@@ -432,6 +440,7 @@ class Company:
         scheduled_at: datetime | None = None,
         workflow_run_id: str | None = None,
         workflow_step_key: str | None = None,
+        goal_id: str | None = None,
     ) -> Task:
         with SessionLocal() as db:
             employee = db.get(Employee, assigned_to) if assigned_to else None
@@ -450,6 +459,7 @@ class Company:
                 scheduled_at=scheduled_at,
                 workflow_run_id=workflow_run_id,
                 workflow_step_key=workflow_step_key,
+                goal_id=goal_id,
             )
             db.add(task)
             db.commit()
@@ -849,6 +859,10 @@ class Company:
             "archived": employee.archived,
             "is_manager": employee.is_manager,
             "office_type": employee.office_type,
+            "origin": getattr(employee, "origin", "seed"),
+            "role_key": getattr(employee, "role_key", ""),
+            "lifecycle_status": getattr(employee, "lifecycle_status", "idle"),
+            "goal_id": getattr(employee, "goal_id", None),
         }
 
     @staticmethod
@@ -870,6 +884,7 @@ class Company:
             "scheduled_at": Company._iso(task.scheduled_at),
             "workflow_run_id": task.workflow_run_id,
             "workflow_step_key": task.workflow_step_key,
+            "goal_id": getattr(task, "goal_id", None),
             "created_at": Company._iso(task.created_at),
             "started_at": Company._iso(task.started_at),
             "completed_at": Company._iso(task.completed_at),
