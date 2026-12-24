@@ -1,4 +1,5 @@
 import type { LiveEvent, Snapshot } from "../types";
+import { storedApiKey } from "./api";
 
 type SnapshotHandler = (snapshot: Snapshot) => void;
 type EventHandler = (event: LiveEvent) => void;
@@ -25,7 +26,8 @@ export class LiveSocket {
   connect(): void {
     this.manuallyClosed = false;
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    const url = `${protocol}://${window.location.host}/api/ws`;
+    const key = storedApiKey();
+    const url = `${protocol}://${window.location.host}/api/ws${key ? `?api_key=${encodeURIComponent(key)}` : ""}`;
     try {
       this.ws = new WebSocket(url);
     } catch {
