@@ -1,7 +1,7 @@
-﻿import "./styles.css";
+import "./styles.css";
 import { icons } from "./components/icons";
 import type { AvatarMode } from "./office3d/HumanAvatar";
-import { OfficeScene } from "./office3d/OfficeScene";
+import { OfficeScene, type CameraPreset } from "./office3d/OfficeScene";
 import { api } from "./services/api";
 import { LiveSocket } from "./services/socket";
 import type { LiveEvent, Snapshot } from "./types";
@@ -37,6 +37,8 @@ declare global {
       focus: (id: string) => void;
       handoff: (from: string, to: string) => void;
       resetCamera: () => void;
+      preset: (name: CameraPreset) => void;
+      lighting: () => string;
     };
   }
 }
@@ -432,6 +434,173 @@ function handleEvent(event: LiveEvent): void {
   scheduleRefresh();
 }
 
+
+/** Enterprise bar: camera presets, day/night lighting, live KPIs, API key. */
+function mountEnterpriseUi(): void {
+  const bar = document.createElement("div");
+  bar.className = "enterprise-bar";
+  bar.innerHTML = `
+    <div class="enterprise-presets" role="group" aria-label="زوايا الكاميرا">
+      <button type="button" data-preset="overview">نظرة عامة</button>
+      <button type="button" data-preset="ceo">المدير التنفيذي</button>
+      <button type="button" data-preset="development">التطوير</button>
+      <button type="button" data-preset="meeting">الاجتماعات</button>
+    </div>
+    <button type="button" class="enterprise-lighting" aria-label="تبديل إضاءة النهار والليل"></button>
+    <div class="enterprise-kpis" aria-live="polite">جارٍ تحميل المؤشرات…</div>
+    <button type="button" class="enterprise-key">مفتاح API</button>`;
+  document.body.appendChild(bar);
+
+  bar.querySelectorAll<HTMLButtonElement>("[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => scene.goToPreset(btn.dataset.preset as CameraPreset));
+  });
+  const lightingBtn = bar.querySelector<HTMLButtonElement>(".enterprise-lighting")!;
+  const syncLighting = () => {
+    lightingBtn.textContent = scene.getLighting() === "day" ? "إضاءة ليلية" : "إضاءة نهارية";
+  };
+  lightingBtn.addEventListener("click", () => {
+    scene.toggleLighting();
+    syncLighting();
+  });
+  syncLighting();
+
+  bar.querySelector<HTMLButtonElement>(".enterprise-key")!.addEventListener("click", () => {
+    const current = window.localStorage.getItem("enterprise_api_key") ?? "";
+    const value = window.prompt(
+      "مفتاح API المؤسسي (اتركه فارغاً للوضع المحلي المفتوح)",
+      current,
+    );
+    if (value === null) return;
+    if (value.trim()) window.localStorage.setItem("enterprise_api_key", value.trim());
+    else window.localStorage.removeItem("enterprise_api_key");
+    window.location.reload();
+  });
+
+  const kpis = bar.querySelector<HTMLElement>(".enterprise-kpis")!;
+  const refreshKpis = async () => {
+    try {
+      const m = await api.metrics();
+      const success =
+        m.tasks.success_rate === null ? "—" : `${Math.round(m.tasks.success_rate * 100)}٪`;
+      const avg =
+        m.tasks.avg_completion_seconds === null
+          ? "—"
+          : `${Math.round(m.tasks.avg_completion_seconds)} ث`;
+      kpis.textContent =
+        `المهام ${m.tasks.total} · نجاح ${success} · موافقات معلقة ${m.tasks.pending_approvals}` +
+        ` · يعمل الآن ${m.employees.working}/${m.employees.total} · متوسط الإنجاز ${avg}`;
+    } catch {
+      kpis.textContent = "المؤشرات غير متاحة (تحقق من مفتاح API)";
+    }
+  };
+
+  // Goal bar: natural-language goal -> generated agents -> delegated tasks.
+  const goalBar = document.createElement("div");
+  goalBar.className = "goal-bar";
+  goalBar.innerHTML = `
+    <div class="goal-plan" hidden></div>
+    <form class="goal-form">
+      <input type="text" class="goal-input" dir="auto"
+        placeholder="اطلب هدفاً… مثال: عيّن وكيل دكتور أشعة، أو فريق مبيعات لمنتج جديد"
+        aria-label="اطلب هدفاً أو مهمة" />
+      <button type="submit" class="goal-submit">تنفيذ الهدف</button>
+    </form>`;
+  document.body.appendChild(goalBar);
+  const goalForm = goalBar.querySelector<HTMLFormElement>(".goal-form")!;
+  const goalInput = goalBar.querySelector<HTMLInputElement>(".goal-input")!;
+  const goalPlan = goalBar.querySelector<HTMLElement>(".goal-plan")!;
+  goalForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const prompt = goalInput.value.trim();
+    if (!prompt) return;
+    const submit = goalBar.querySelector<HTMLButtonElement>(".goal-submit")!;
+    submit.disabled = true;
+    submit.textContent = "جارٍ توليد الفريق…";
+    void (async () => {
+      try {
+        let goal;
+        try {
+          goal = await api.createGoal(prompt);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (!message.includes("needs_approval") && !message.includes("الحد")) throw error;
+          if (!window.confirm(`${message}\n\nالموافقة على تجاوز الحد وإنشاء الفريق؟`)) return;
+          goal = await api.createGoal(prompt, true);
+        }
+        const agents = goal.agents
+          .map((a) => `${a.name} (${a.title}${a.created ? " — جديد" : " — إعادة استخدام"}${a.regulated ? " — بموافقة بشرية" : ""})`)
+          .join(" · ");
+        const tasks = goal.tasks
+          .map((t) => `${t.title} ← ${t.assigned_name} [${t.status}]`)
+          .join("\n");
+        goalPlan.hidden = false;
+        goalPlan.textContent =
+          `${goal.title}${goal.regulated ? " — مهنة منظمة: التنفيذ بانتظار موافقة مختص مرخص" : ""}\n` +
+          `الوكلاء: ${agents}\nالمهام:\n${tasks}`;
+        goalInput.value = "";
+        await refresh();
+        if (goal.agents[0]) scene.focus(goal.agents[0].employee_id);
+      } catch (error) {
+        shell.toast(error instanceof Error ? error.message : "تعذر إنشاء الهدف", "error", 8000);
+      } finally {
+        submit.disabled = false;
+        submit.textContent = "تنفيذ الهدف";
+      }
+    })();
+  });
+
+  // Isolated browser on the local server (per user/tenant profile).
+  const browserCard = document.createElement("div");
+  browserCard.className = "browser-card";
+  browserCard.innerHTML = `
+    <div class="browser-head">
+      <strong>متصفح السيرفر المحلي</strong>
+      <span class="browser-state">جارٍ الفحص…</span>
+    </div>
+    <div class="browser-sessions"></div>
+    <button type="button" class="browser-new">جلسة متصفح معزولة جديدة</button>`;
+  document.body.appendChild(browserCard);
+  const browserState = browserCard.querySelector<HTMLElement>(".browser-state")!;
+  const browserSessions = browserCard.querySelector<HTMLElement>(".browser-sessions")!;
+  const refreshBrowser = async (): Promise<void> => {
+    try {
+      const [health, sessions] = await Promise.all([api.browserHealth(), api.browserSessions()]);
+      browserState.textContent =
+        health.runtime === "simulated"
+          ? "محاكاة — فعّل Playwright للتصفح الحي"
+          : `حي: ${health.runtime}`;
+      browserSessions.innerHTML = sessions.length
+        ? sessions
+            .map(
+              (session) => `<div class="browser-row">
+                <span>${session.status} · ${session.current_url || "بدون صفحة"}</span>
+                <button type="button" data-browser-stop="${session.id}">إيقاف</button>
+                <button type="button" data-browser-resume="${session.id}">استئناف</button>
+              </div>`,
+            )
+            .join("")
+        : "<div class=\"browser-empty\">لا جلسات بعد — بروفايلك معزول على هذا السيرفر</div>";
+      browserSessions.querySelectorAll<HTMLButtonElement>("[data-browser-stop]").forEach((btn) =>
+        btn.addEventListener("click", () => void api.stopBrowserSession(btn.dataset.browserStop!).then(refreshBrowser)),
+      );
+      browserSessions.querySelectorAll<HTMLButtonElement>("[data-browser-resume]").forEach((btn) =>
+        btn.addEventListener("click", () => void api.resumeBrowserSession(btn.dataset.browserResume!).then(refreshBrowser)),
+      );
+    } catch {
+      browserState.textContent = "غير متاح";
+    }
+  };
+  browserCard.querySelector<HTMLButtonElement>(".browser-new")!.addEventListener("click", () => {
+    void api.createBrowserSession().then(refreshBrowser).catch((error: unknown) =>
+      shell.toast(error instanceof Error ? error.message : "تعذر إنشاء الجلسة", "error", 6000),
+    );
+  });
+  void refreshBrowser();
+  window.setInterval(() => void refreshBrowser(), 30_000);
+  void refreshKpis();
+  window.setInterval(() => void refreshKpis(), 30000);
+}
+
 async function boot(): Promise<void> {
   shell = new UiShell(uiRoot, overlayRoot, {
     onControl: async (action) => {
@@ -498,8 +667,11 @@ async function boot(): Promise<void> {
     focus: (id: string) => scene.focus(id),
     handoff: (from: string, to: string) => scene.handoff(from, to, 6),
     resetCamera: () => scene.resetCamera(),
+    preset: (name: CameraPreset) => scene.goToPreset(name),
+    lighting: () => scene.getLighting(),
   };
   mountAudioUi();
+  mountEnterpriseUi();
   const socket = new LiveSocket({
     onSnapshot: (next) => applySnapshot(next),
     onEvent: handleEvent,
