@@ -219,6 +219,12 @@ class Workstation(Base):
     rotation: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(24), default="available", index=True)
     employee_id: Mapped[str | None] = mapped_column(String(40), ForeignKey("employees.id"), nullable=True, unique=True)
+    # Temporary agent pods reuse the workstation table: kind="pod" rows are
+    # allocated for one goal and released when the agent's work ends.
+    kind: Mapped[str] = mapped_column(String(24), default="desk", index=True)
+    label: Mapped[str] = mapped_column(String(40), default="")
+    color: Mapped[str] = mapped_column(String(16), default="")
+    goal_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
 
 
 class EmployeePermission(Base):
