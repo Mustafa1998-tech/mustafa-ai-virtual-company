@@ -29,10 +29,23 @@ import type {
 
 const BASE = "";
 
+export function storedApiKey(): string {
+  try {
+    return window.localStorage.getItem("enterprise_api_key") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const key = storedApiKey();
   const response = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(options?.headers ?? {}) },
     ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(key ? { "X-API-Key": key } : {}),
+      ...(options?.headers ?? {}),
+    },
   });
   if (!response.ok) {
     let detail = response.statusText;
@@ -61,6 +74,52 @@ function query(params: Record<string, string | number | boolean | null | undefin
 export const api = {
   state: () => request<Snapshot>("/api/state"),
   health: () => request<Record<string, unknown>>("/api/health"),
+  createGoal: (prompt: string, approveOverLimit = false) =>
+    request<{
+      goal_id: string;
+      title: string;
+      status: string;
+      regulated: boolean;
+      agents: Array<{
+        employee_id: string; name: string; title: string;
+        created: boolean; reused: boolean; regulated: boolean;
+      }>;
+      tasks: Array<{
+        task_id: string; title: string; assigned_name: string; status: string;
+      }>;
+    }>("/api/goals", {
+      method: "POST",
+      body: JSON.stringify({ prompt, approve_over_limit: approveOverLimit, auto_execute: true }),
+    }),
+  browserHealth: () =>
+    request<{ runtime: string; running_sessions: number; queued_sessions: number }>(
+      "/api/browser/health",
+    ),
+  browserSessions: () =>
+    request<Array<{ id: string; status: string; current_url: string; runtime: string }>>(
+      "/api/browser/sessions",
+    ),
+  createBrowserSession: () =>
+    request<{ id: string; status: string }>("/api/browser/sessions", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  stopBrowserSession: (id: string) =>
+    request(`/api/browser/sessions/${id}/stop`, { method: "POST" }),
+  resumeBrowserSession: (id: string) =>
+    request(`/api/browser/sessions/${id}/resume`, { method: "POST" }),
+  metrics: () =>
+    request<{
+      tasks: {
+        total: number;
+        by_status: Record<string, number>;
+        success_rate: number | null;
+        pending_approvals: number;
+        avg_completion_seconds: number | null;
+      };
+      employees: { total: number; online: number; working: number };
+      tool_executions: { total: number; error_rate: number | null };
+    }>("/api/metrics"),
   employees: (includeArchived = false) =>
     request<Employee[]>(`/api/employees${query({ include_archived: includeArchived })}`),
   employee: (id: string) => request<EmployeeDetail>(`/api/employees/${encodeURIComponent(id)}`),
