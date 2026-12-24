@@ -35,6 +35,8 @@ from app.orchestration.scheduler import SchedulerError, TaskScheduler
 from app.services.ollama import OllamaError, ollama
 from app.services.conversations import ConversationEngine
 from app.services.memory import MemoryError, MemoryService
+from app.services.markdown_memory import markdown_memory
+from app.services.pods import list_pods, maybe_release_after_task, pod_payload
 from app.services.presentations import PresentationService
 from app.audio.tts import TTSService
 from app.audio.voices import VoiceIdentityManager
@@ -836,7 +838,16 @@ class Company:
         return value.isoformat() if value else None
 
     def employee_dto(self, employee: Employee) -> dict[str, Any]:
+        pod = {"pod_id": None, "pod_label": None, "pod_color": None, "pod_status": "none"}
+        if getattr(employee, "origin", "seed") == "dynamic":
+            try:
+                with SessionLocal() as _db:
+                    pod = pod_payload(_db, employee)
+            except Exception:
+                pass
         return {
+            **pod,
+            "memory_path": f"employees/{employee.id}/MEMORY.md",
             "id": employee.id,
             "name": employee.name,
             "name_en": employee.name_en,
@@ -915,6 +926,8 @@ class Company:
             on_break = sum(1 for e in employees if e.online and e.status == "break")
             waiting = sum(1 for e in employees if e.online and e.status == "waiting")
             employee_dtos = [self.employee_dto(e) for e in employees]
+            pod_dtos = list_pods(db)
+            db.commit()
             task_dtos = [self.task_dto(t) for t in tasks]
             activity_dtos = [
                 {
@@ -975,6 +988,7 @@ class Company:
 
         return {
             "employees": employee_dtos,
+            "pods": pod_dtos,
             "tasks": task_dtos,
             "current_tasks": current_tasks,
             "activities": activity_dtos,
@@ -1124,7 +1138,29 @@ class Company:
                     )
                 )
 
+    def _release_pod_after_task(self, task_id: str) -> None:
+        try:
+            with SessionLocal() as db:
+                task = db.get(Task, task_id)
+                if task is None:
+                    return
+                result = maybe_release_after_task(db, task)
+                db.commit()
+            if result and result.get("released_pod") and task.assigned_to:
+                markdown_memory.append_agent(
+                    task.assigned_to, "تحرير المكتب المؤقت",
+                    f"- حُرّر {result['released_pod']} بعد انتهاء كل المهام النشطة.\n"
+                    "- الذاكرة باقية في هذا الملف للمهام القادمة.",
+                )
+                markdown_memory.append_company(
+                    "تحرير مكتب مؤقت",
+                    f"- الوكيل `{task.assigned_to}` حرّر {result['released_pod']}.",
+                )
+        except Exception:
+            logger.debug("pod release skipped", exc_info=True)
+
     async def on_task_completed(self, task_id: str) -> None:
+        self._release_pod_after_task(task_id)
         ready = self.scheduler.on_task_completed(task_id)
         for dependent_id in ready:
             self.enqueue(dependent_id)
@@ -1139,6 +1175,7 @@ class Company:
         await self.workflows.handle_task_completed(task_id)
 
     async def on_task_failed(self, task_id: str) -> None:
+        self._release_pod_after_task(task_id)
         affected = self.scheduler.on_task_failed(task_id)
         for dependent_id in affected:
             await self.publish(
@@ -1152,6 +1189,7 @@ class Company:
         await self.workflows.handle_task_failed(task_id)
 
     async def on_task_cancelled(self, task_id: str) -> None:
+        self._release_pod_after_task(task_id)
         affected = self.scheduler.on_task_failed(task_id)
         for dependent_id in affected:
             await self.publish(
@@ -1173,6 +1211,25 @@ class Company:
         detail: str = "",
         outcome: str = "completed",
     ) -> None:
+        try:
+            agent_id = employee.id if employee else task.assigned_to
+            if agent_id:
+                markdown_memory.append_agent(
+                    agent_id,
+                    "اكتملت مهمة" if outcome == "completed" else f"نتيجة مهمة: {outcome}",
+                    f"- المهمة: {task.title} (`{task.id}`)\n"
+                    f"- الملخص: {summary}\n"
+                    + (f"- التفاصيل/الدرس: {detail}\n" if detail else ""),
+                    name=employee.name if employee else "",
+                    title=employee.title if employee else "",
+                    role_key=employee.role_key if employee else "",
+                )
+                markdown_memory.append_company(
+                    f"نتيجة مهمة — {task.title}",
+                    f"- الوكيل: `{agent_id}` — النتيجة: {outcome}\n- {summary}",
+                )
+        except Exception:
+            logger.debug("markdown memory capture failed", exc_info=True)
         try:
             await self.memory.remember_task_result(
                 task_id=task.id,
