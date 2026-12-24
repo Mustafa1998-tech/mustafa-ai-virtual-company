@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -72,6 +73,10 @@ def safe_path(relative: str, root: str | Path | None = None) -> Path:
     base = resolve_root(root)
     if not relative or relative.strip() in {"", "."}:
         return base
+    # Reject Windows drive/UNC/backslash forms even on Linux, where Path
+    # would otherwise treat "C:\\Windows\\system.ini" as a relative name.
+    if "\\" in relative or re.match(r"^[A-Za-z]:", relative):
+        raise ToolError("المسار غير مسموح: يجب أن يكون نسبياً داخل مساحة العمل")
     candidate = Path(relative)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ToolError("المسار غير مسموح: يجب أن يكون نسبياً داخل مساحة العمل")
@@ -212,7 +217,7 @@ async def local_http_check(url: str) -> ToolResult:
     if rejection:
         return ToolResult(False, rejection, {"blocked": True})
     try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False, trust_env=False) as client:
             response = await client.get(url)
         body = response.text[:4000]
         return ToolResult(
