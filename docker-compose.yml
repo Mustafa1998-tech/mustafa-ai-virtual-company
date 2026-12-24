@@ -1,0 +1,46 @@
+# Enterprise pilot deployment: app + local Ollama, data in named volumes.
+# Copy .env.example to .env and set real API keys before exposing the port.
+services:
+  app:
+    build: .
+    image: mustafa-ai-virtual-company:latest
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      ENTERPRISE_API_KEYS: "${ENTERPRISE_API_KEYS:-}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-1200}"
+      OLLAMA_BASE_URL: "http://ollama:11434"
+      DATABASE_URL: "sqlite:////data/company.db"
+    volumes:
+      - company-data:/data
+      - company-workspace:/app/backend/workspace
+    depends_on:
+      - ollama
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    # GPU hosts: uncomment the deploy block (requires NVIDIA container toolkit).
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  company-data:
+  company-workspace:
+  ollama-models:
