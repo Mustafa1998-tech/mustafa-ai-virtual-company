@@ -183,9 +183,9 @@ export class HumanAvatar {
         const material = mesh.material as THREE.MeshStandardMaterial;
         if (material && material.isMeshStandardMaterial) {
           const prepared = material.clone();
-          prepared.envMapIntensity = 0.7;
-          prepared.roughness = Math.max(0.42, prepared.roughness ?? 0.6);
-          if (tint) prepared.color.lerp(new THREE.Color(tint), 0.16);
+          prepared.envMapIntensity = 0.95;
+          prepared.roughness = Math.min(0.85, Math.max(0.34, prepared.roughness ?? 0.6));
+          if (tint) prepared.color.lerp(new THREE.Color(tint), 0.22);
           mesh.material = prepared;
         }
       }
